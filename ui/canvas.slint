@@ -51,11 +51,22 @@ export component Canvas inherits Rectangle {
         clip: true;
 
         // ---------- 元素 ----------
+        // 动效插值全部在这里：`el.appearance`（0..1，Rust 的时间轴求值结果）决定
+        // 不透明度、位移与缩放，画布不做任何"自己计时"的动画，
+        // 因此拖时间轴 / 单帧截图 / 正常播放看到的都是同一个状态。
         for el in root.elements : Rectangle {
-            x: el.x * root.sc;
-            y: el.y * root.sc;
-            width: el.w * root.sc;
-            height: el.h * root.sc;
+            // 出现进度：hint-only 的占位框不做动效
+            property <float> ap: el.hint-only ? 1.0 : el.appearance;
+            // 上移动效的位移量（页面单位 × 缩放比）
+            property <length> drift: el.anim == "slide_up" ? 26px * (1.0 - ap) * root.sc : 0px;
+            // 放大动效的缩放系数：0.94 → 1.00
+            property <float> zoom: el.anim == "zoom_pop" ? 0.94 + 0.06 * ap : 1.0;
+
+            opacity: el.hint-only ? 0.75 : ap;
+            x: (el.x + el.w * (1.0 - zoom) / 2.0) * root.sc;
+            y: (el.y + el.h * (1.0 - zoom) / 2.0) * root.sc + drift;
+            width: el.w * zoom * root.sc;
+            height: el.h * zoom * root.sc;
             background: el.has-background ? el.background : transparent;
             border-radius: 3px;
 
@@ -77,20 +88,20 @@ export component Canvas inherits Rectangle {
                 wrap: word-wrap;
                 horizontal-alignment: el.align == 1 ? center : (el.align == 2 ? right : left);
                 vertical-alignment: center;
-                width: el.w * root.sc;
-                height: el.h * root.sc;
+                width: el.w * zoom * root.sc;
+                height: el.h * zoom * root.sc;
             }
             if !el.hint-only && el.kind == "image" && el.has-image : Image {
                 source: el.image;
-                width: el.w * root.sc;
-                height: el.h * root.sc;
+                width: el.w * zoom * root.sc;
+                height: el.h * zoom * root.sc;
                 image-fit: contain;
             }
             if !el.hint-only && el.kind == "shape" : Rectangle {
                 // V1 只画一个占位方框（Shape 是预留扩展位，见 README）
                 background: transparent;
-                width: el.w * root.sc;
-                height: el.h * root.sc;
+                width: el.w * zoom * root.sc;
+                height: el.h * zoom * root.sc;
                 border-width: 2px;
                 border-color: el.color;
                 border-radius: 6px;
@@ -100,8 +111,8 @@ export component Canvas inherits Rectangle {
             if el.ghost : BracketFrame {
                 x: 0;
                 y: 0;
-                width: el.w * root.sc;
-                height: el.h * root.sc;
+                width: el.w * zoom * root.sc;
+                height: el.h * zoom * root.sc;
                 tint: #9aa4b2;
             }
 
@@ -109,8 +120,8 @@ export component Canvas inherits Rectangle {
             if el.selected : Rectangle {
                 x: 0;
                 y: 0;
-                width: el.w * root.sc;
-                height: el.h * root.sc;
+                width: el.w * zoom * root.sc;
+                height: el.h * zoom * root.sc;
                 background: transparent;
                 border-width: 2px;
                 border-color: Theme.accent;
@@ -119,7 +130,7 @@ export component Canvas inherits Rectangle {
 
             // 演练时的快捷键提示（1-9 / 空格）
             if el.trigger-label != "" : Rectangle {
-                x: max(0px, el.w * root.sc - 24px);
+                x: max(0px, el.w * zoom * root.sc - 24px);
                 y: 2px;
                 width: 22px;
                 height: 18px;

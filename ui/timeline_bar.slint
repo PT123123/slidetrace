@@ -1,8 +1,12 @@
-// 时间轴：事件刻度 + 波形 + 播放头拖动。
+// 时间轴：事件刻度 + 波形 + 播放头拖动 + 刻度拖动（改事件时间）。
 //
 // 波形用一条**填充包络 Path**绘制（而不是几百个矩形）：`d` 由 Rust 从 WAV
 // 降采样后一次性生成，viewbox 固定为 0..100 × 0..100，`fit: fill`。
 // 事件刻度与播放头是普通 Rectangle，直接按像素定位。
+//
+// 轨道的指针事件一律原样交给 Rust（`track-pointer(kind, x, w)`）：
+// 命中哪个刻度、拖到什么时间、要不要 seek，全部由状态机判定，
+// UI 这一侧不做任何时间换算，避免两套时间。
 
 import { Theme, EventTick, ChipButton, SectionLabel } from "theme.slint";
 
@@ -17,16 +21,25 @@ export component TimelineBar inherits Rectangle {
     in property <string> time-label: "00:00.0";
     in property <string> duration-label: "00:00.0";
     in property <string> status: "";
+    // 只有回放模式允许编辑事件（检查器里会说明）
+    in property <bool> editable: false;
+    // 选中事件的气泡：位置（0..1 归一化）与文案由 Rust 算好，UI 只负责画
+    in property <bool> has-selection: false;
+    in property <float> selection-x: 0;
+    in property <string> selection-label: "";
+    in property <string> selection-time: "";
     // 演练选择
     in property <int> rehearsal-index: 0;
     in property <int> rehearsal-count: 0;
     in property <string> rehearsal-name: "";
 
-    callback seek(float);
     callback play-toggle();
     callback stop();
     callback rehearsal-prev();
     callback rehearsal-next();
+    // 轨道上的原始指针事件：kind = down|move|up，x/w 为轨道内的像素。
+    // 像素→秒、命中哪个刻度、要不要 seek，全部由 Rust 决定。
+    callback track-pointer(string, float, float);
 
     background: Theme.panel;
     border-width: 1px;
@@ -96,6 +109,18 @@ export component TimelineBar inherits Rectangle {
                 }
             }
 
+            // 编辑提示
+            if root.editable : Text {
+                x: 620px;
+                y: 0;
+                height: parent.height;
+                width: self.preferred-width;
+                text: "拖动刻度改时间 · 点击选中后 Delete 删除 · Ctrl+Z 撤销";
+                color: Theme.text-dim;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
             // 时间
             Text {
                 x: parent.width - self.width - 14px;
@@ -118,13 +143,16 @@ export component TimelineBar inherits Rectangle {
             property <length> head-x: root.duration > 0
                 ? (root.position / root.duration) * self.width
                 : 0px;
+            // 选中刻度气泡的横向位置（夹在轨道内，避免被裁掉）
+            property <length> bubble-w: 132px;
+            property <length> sel-x: root.selection-x * track.width;
 
             // 波形包络
             if root.wave-path != "" : Path {
                 x: 0;
-                y: 6px;
+                y: 20px;
                 width: track.width;
-                height: track.height - 22px;
+                height: max(10px, track.height - 40px);
                 viewbox-x: 0;
                 viewbox-y: 0;
                 viewbox-width: 1000;
@@ -146,15 +174,50 @@ export component TimelineBar inherits Rectangle {
 
             // 事件刻度
             for t in root.ticks : Rectangle {
-                x: root.duration > 0 ? (t.x * track.width) : 0px;
-                y: 2px;
-                width: 2px;
-                height: track.height - 18px;
+                x: root.duration > 0 ? (t.x * track.width) - (t.selected ? 1px : 0px) : 0px;
+                y: t.selected ? 4px : 14px;
+                width: t.selected ? 3px : 2px;
+                height: t.selected ? track.height - 8px : track.height - 26px;
                 background: t.kind == "page" ? Theme.accent
                     : (t.kind == "script" ? Theme.accent-2
                     : (t.kind == "hide" ? Theme.danger
                     : (t.kind == "marker" ? Theme.warn : #9db8e8)));
-                opacity: 0.9;
+                opacity: t.selected ? 1.0 : 0.9;
+
+                // 选中刻度的抓手：暗示"可以左右拖"
+                if t.selected : Rectangle {
+                    x: -4px;
+                    y: -3px;
+                    width: 11px;
+                    height: 11px;
+                    border-radius: 5px;
+                    background: Theme.warn;
+                    border-width: 1px;
+                    border-color: #1a1f28;
+                }
+            }
+
+            // 选中事件的气泡（事件名 + 时间）
+            if root.has-selection : Rectangle {
+                x: min(max(track.sel-x - track.bubble-w / 2, 2px), max(2px, track.width - track.bubble-w - 2px));
+                y: 1px;
+                width: track.bubble-w;
+                height: 18px;
+                border-radius: 5px;
+                background: #2b3444;
+                border-width: 1px;
+                border-color: Theme.warn;
+                Text {
+                    x: 6px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    text: root.selection-label + " @ " + root.selection-time;
+                    color: Theme.text;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
             }
 
             // 播放头
@@ -174,21 +237,23 @@ export component TimelineBar inherits Rectangle {
                 background: Theme.danger;
             }
 
-            // 拖动定位
+            // 轨道交互：按下 / 拖动 / 抬起都原样上报（含轨道宽度，供 Rust 换算秒）
+            // - `move` 在**没按下的悬停**时也会送到这里（Slint 对每个 Moved 都发
+            //   pointer-event），所以"是否在拖动"由 Rust 的 `track_pressed` 判定：
+            //   悬停划过时间轴不会误触发 seek。
+            // - `cancel`（指针移出窗口）按"抬起"处理，否则拖动会卡在按住状态。
+            // - `moved` 不再单独上报，避免同一帧两次改时间。
             scrub := TouchArea {
                 mouse-cursor: pointer;
                 pointer-event(e) => {
                     if (e.button == PointerEventButton.left || e.button == PointerEventButton.other) {
-                        if (e.kind == PointerEventKind.down || e.kind == PointerEventKind.up) {
-                            if (root.duration > 0) {
-                                root.seek(max(0.0, min(1.0, scrub.mouse-x / scrub.width)) * root.duration);
-                            }
+                        if (e.kind == PointerEventKind.down) {
+                            root.track-pointer("down", scrub.mouse-x / 1px, scrub.width / 1px);
+                        } else if (e.kind == PointerEventKind.move) {
+                            root.track-pointer("move", scrub.mouse-x / 1px, scrub.width / 1px);
+                        } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                            root.track-pointer("up", scrub.mouse-x / 1px, scrub.width / 1px);
                         }
-                    }
-                }
-                moved => {
-                    if (root.duration > 0) {
-                        root.seek(max(0.0, min(1.0, scrub.mouse-x / scrub.width)) * root.duration);
                     }
                 }
             }

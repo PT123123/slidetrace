@@ -85,6 +85,20 @@ export component AppWindow inherits Window {
     in property <[ScriptRow]> script-rows: [];
     in-out property <int> script-level: 0;
     in-out property <bool> script-open: true;
+    // 提词器（演讲模式下把讲稿面板展开）
+    in-out property <bool> teleprompter-open: false;
+    // 自动滚动与字号档位（0=小 1=中 2=大）
+    in-out property <bool> script-autoscroll: false;
+    in-out property <int> script-font-level: 1;
+    // 行高与字号由 Rust 统一计算后传下来，保证滚动位置与行位置一致
+    in property <length> script-row-height: 46px;
+    in property <length> script-font-px: 14px;
+    // 讲稿面板的滚动位置与可视高度（`content-y` 沿用 Flickable 约定：向下为负）。
+    // 与面板之间是 `<=>` 双向链接，所以 Rust 写它 = 滚动，用户拖动 = 回传，
+    // 两边都不会把对方的绑定弄失效（Slint 的双向绑定会拦截赋值并转发）。
+    in-out property <length> script-content-y: 0px;
+    // 面板可视高度：直接读面板自己的计算值，避免在 Rust 里重复一份布局常量
+    in property <length> script-viewport-h: script-panel.viewport-h;
 
     // ================= 时间轴 =================
     in property <[EventTick]> ticks: [];
@@ -97,12 +111,29 @@ export component AppWindow inherits Window {
     in property <int> rehearsal-index: 0;
     in property <int> rehearsal-count: 0;
     in property <string> rehearsal-name: "";
+    // 选中事件的气泡
+    in property <bool> has-selection: false;
+    in property <float> selection-x: 0;
+    in property <string> selection-label: "";
+    in property <string> selection-time: "";
+
+    // ================= 检查器（时间轴编辑 / 动效 / 讲稿） =================
+    in property <bool> has-event: false;
+    in property <string> event-label: "";
+    in property <string> event-time-label: "";
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <string> undo-label: "撤销";
+    in property <string> redo-label: "重做";
+    in property <bool> has-element: false;
+    // "none" | "fade" | "slide_up" | "zoom_pop"
+    in property <string> anim-kind: "fade";
+    in property <string> anim-duration-label: "0.35s";
 
     // ================= 回调 =================
     callback mode-request(int);
     callback record-toggle();
     callback play-toggle();
-    callback seek(float);
     callback stop-playback();
     callback toolbar(string);
     callback canvas-pointer(string, float, float);
@@ -121,6 +152,15 @@ export component AppWindow inherits Window {
     callback inspector-toggle();
     callback delete-selected();
     callback key-action(string, bool, bool);
+    callback track-pointer(string, float, float);
+    callback event-delete();
+    callback undo();
+    callback redo();
+    callback anim-set(string);
+    callback anim-duration(float);
+    callback script-autoscroll-toggle();
+    callback script-font-set(int);
+    callback teleprompter-toggle();
 
     // 全局快捷键。
     // Slint 的事件传播是「焦点元素 → 逐级向上冒泡」，所以当文本输入框有焦点时
@@ -213,6 +253,12 @@ export component AppWindow inherits Window {
                     active: false;
                     visible: root.mode != AppMode.present;
                     clicked => { root.mode-request(3); }
+                }
+                ChipButton {
+                    label: "提词器";
+                    active: root.teleprompter-open;
+                    visible: root.mode == AppMode.present;
+                    clicked => { root.teleprompter-toggle(); }
                 }
                 ChipButton {
                     label: "退出演讲";
@@ -454,6 +500,153 @@ export component AppWindow inherits Window {
                         clicked => { root.delete-selected(); }
                     }
 
+                    // ---------- 元素动效（SPEC §17） ----------
+                    if root.has-element : VerticalLayout {
+                        spacing: 4px;
+
+                        Rectangle { height: 1px; background: Theme.line; }
+                        SectionLabel { height: 18px; text: "出现动效  ANIMATION"; }
+                        Text {
+                            height: 16px;
+                            text: "元素出现 / 消失时的过渡方式与时长";
+                            color: Theme.text-dim;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 3px;
+                            alignment: start;
+                            ChipButton {
+                                label: "硬切";
+                                pad: 7px;
+                                active: root.anim-kind == "none";
+                                clicked => { root.anim-set("none"); }
+                            }
+                            ChipButton {
+                                label: "淡入";
+                                pad: 7px;
+                                active: root.anim-kind == "fade";
+                                clicked => { root.anim-set("fade"); }
+                            }
+                            ChipButton {
+                                label: "上移";
+                                pad: 7px;
+                                active: root.anim-kind == "slide_up";
+                                clicked => { root.anim-set("slide_up"); }
+                            }
+                            ChipButton {
+                                label: "放大";
+                                pad: 7px;
+                                active: root.anim-kind == "zoom_pop";
+                                clicked => { root.anim-set("zoom_pop"); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 4px;
+                            alignment: start;
+                            ChipButton {
+                                label: "− 0.05s";
+                                pad: 8px;
+                                clicked => { root.anim-duration(-0.05); }
+                            }
+                            Text {
+                                width: 62px;
+                                text: root.anim-duration-label;
+                                color: Theme.text;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                            ChipButton {
+                                label: "+ 0.05s";
+                                pad: 8px;
+                                clicked => { root.anim-duration(0.05); }
+                            }
+                        }
+                    }
+
+                    // ---------- 时间轴事件（回放模式可编辑） ----------
+                    if root.mode == AppMode.review : VerticalLayout {
+                        spacing: 4px;
+
+                        Rectangle { height: 1px; background: Theme.line; }
+                        SectionLabel { height: 18px; text: "时间轴事件  EVENT"; }
+                        Text {
+                            height: 16px;
+                            text: root.has-event
+                                ? root.event-label + "  @  " + root.event-time-label
+                                : "点一下时间轴上的刻度来选中事件";
+                            color: root.has-event ? Theme.text : Theme.text-dim;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 4px;
+                            alignment: start;
+                            ChipButton {
+                                label: "删除事件";
+                                pad: 8px;
+                                enabled: root.has-event;
+                                clicked => { root.event-delete(); }
+                            }
+                            ChipButton {
+                                label: "撤销";
+                                pad: 8px;
+                                enabled: root.can-undo;
+                                clicked => { root.undo(); }
+                            }
+                            ChipButton {
+                                label: "重做";
+                                pad: 8px;
+                                enabled: root.can-redo;
+                                clicked => { root.redo(); }
+                            }
+                        }
+                        Text {
+                            height: 30px;
+                            text: root.can-undo ? root.undo-label : "拖动刻度改时间 · Delete 删除 · Ctrl+Z 撤销";
+                            color: Theme.text-dim;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // ---------- 讲稿 / 提词器 ----------
+                    Rectangle { height: 1px; background: Theme.line; }
+                    SectionLabel { height: 18px; text: "讲稿  SCRIPT"; }
+                    HorizontalLayout {
+                        height: 26px;
+                        spacing: 4px;
+                        alignment: start;
+                        ChipButton {
+                            label: root.script-autoscroll ? "自动滚动 ●" : "自动滚动 ○";
+                            active: root.script-autoscroll;
+                            pad: 8px;
+                            clicked => { root.script-autoscroll-toggle(); }
+                        }
+                        ChipButton {
+                            label: "小";
+                            active: root.script-font-level == 0;
+                            pad: 7px;
+                            clicked => { root.script-font-set(0); }
+                        }
+                        ChipButton {
+                            label: "中";
+                            active: root.script-font-level == 1;
+                            pad: 7px;
+                            clicked => { root.script-font-set(1); }
+                        }
+                        ChipButton {
+                            label: "大";
+                            active: root.script-font-level == 2;
+                            pad: 7px;
+                            clicked => { root.script-font-set(2); }
+                        }
+                    }
+
                     Rectangle { height: 1px; background: Theme.line; }
                     SectionLabel { height: 18px; text: "音频  AUDIO"; }
                     Text {
@@ -488,21 +681,32 @@ export component AppWindow inherits Window {
         }
 
         // ==================== 讲稿 ====================
-        ScriptPanel {
-            height: root.script-open ? 156px : 34px;
-            visible: root.mode != AppMode.present;
+        // 默认只在非演讲模式出现；演讲模式打开「提词器」后同样可用（SPEC §22 的极简
+        // 默认 + SPEC §9-C 的提词器能力，两者用开关兼顾）。
+        script-panel := ScriptPanel {
+            height: root.mode == AppMode.present
+                ? (root.teleprompter-open ? 220px : 0px)
+                : (root.script-open ? 156px : 34px);
+            visible: root.mode != AppMode.present || root.teleprompter-open;
             rows: root.script-rows;
             level: root.script-level;
             open: root.script-open;
             can-mark: root.mode == AppMode.rehearse;
+            autoscroll: root.script-autoscroll;
+            font-level: root.script-font-level;
+            row-height: root.script-row-height;
+            font-px: root.script-font-px;
+            content-y <=> root.script-content-y;
             row-click(idx) => { root.script-row-click(idx); }
             set-level(l) => { root.script-level-set(l); }
             toggle => { root.script-toggle(); }
+            autoscroll-toggle => { root.script-autoscroll-toggle(); }
+            font-level-set(l) => { root.script-font-set(l); }
         }
 
         // ==================== 时间轴 ====================
         TimelineBar {
-            height: 78px;
+            height: 88px;
             visible: root.mode != AppMode.present;
             ticks: root.ticks;
             wave-path: root.wave-path;
@@ -513,14 +717,19 @@ export component AppWindow inherits Window {
             time-label: root.position-label;
             duration-label: root.duration-label;
             status: root.status;
+            editable: root.mode == AppMode.review;
+            has-selection: root.has-selection;
+            selection-x: root.selection-x;
+            selection-label: root.selection-label;
+            selection-time: root.selection-time;
             rehearsal-index: root.rehearsal-index;
             rehearsal-count: root.rehearsal-count;
             rehearsal-name: root.rehearsal-name;
-            seek(t) => { root.seek(t); }
             play-toggle => { root.play-toggle(); }
             stop => { root.stop-playback(); }
             rehearsal-prev => { root.rehearsal-prev(); }
             rehearsal-next => { root.rehearsal-next(); }
+            track-pointer(kind, x, w) => { root.track-pointer(kind, x, w); }
         }
 
         // ==================== 演讲模式提示条 ====================

@@ -84,6 +84,42 @@ impl Rehearsal {
         sort_events(&mut self.events);
     }
 
+    /// 把第 `index` 个事件移动到 `new_t`，并保持事件数组按时间有序。
+    ///
+    /// 返回该事件**移动后的新下标**：排序会改变下标，UI 的选中态必须跟着走，
+    /// 否则下一次拖动会拖到别的刻度上。
+    ///
+    /// 实现是"摘出来 → 按 (时间, 类型次序) 插回去"，而不是整表重排序：
+    /// 稳定排序在面对 `(t, 类型)` 完全相同的多个事件时只保证相对顺序，
+    /// 无法反查"我拖的那个现在在哪"。插入规则固定为
+    /// "新的 (时间, 类型次序) 相同的事件排在已有事件之后"。
+    pub fn move_event(&mut self, index: usize, new_t: f64) -> usize {
+        if index >= self.events.len() {
+            return index;
+        }
+        let mut ev = self.events.remove(index);
+        ev.set_time(new_t);
+        let rank = ev.tie_break_rank();
+        let pos = self
+            .events
+            .iter()
+            .position(|e| e.time() > new_t || (e.time() == new_t && e.tie_break_rank() > rank))
+            .unwrap_or(self.events.len());
+        self.events.insert(pos, ev);
+        pos
+    }
+
+    /// 删除第 `index` 个事件并返回它；越界返回 `None`。
+    ///
+    /// 删除 `Reveal` 之后元素在回放里就不会再出现——因为"什么时候出现"
+    /// 唯一地由事件序列决定，没有第二份可见性数据需要同步。
+    pub fn remove_event(&mut self, index: usize) -> Option<TimelineEvent> {
+        if index >= self.events.len() {
+            return None;
+        }
+        Some(self.events.remove(index))
+    }
+
     /// 同一页面上的笔迹。
     pub fn strokes_on<'a>(&'a self, page_id: &'a str) -> impl Iterator<Item = &'a Stroke> + 'a {
         self.strokes.iter().filter(move |s| s.page_id == page_id)
@@ -214,9 +250,103 @@ mod tests {
         assert_eq!(r.section_reveal_time("s3"), Some(12.0));
     }
 
+    // ---------- 时间轴事件编辑（移动 / 删除） ----------
+
+    fn editing_rehearsal() -> Rehearsal {
+        let mut r = Rehearsal::new("r1", "演练", "p1");
+        r.duration = 40.0;
+        for (id, t) in [("a", 2.0), ("b", 8.0), ("c", 20.0)] {
+            r.push_event(TimelineEvent::Reveal {
+                element_id: id.to_string(),
+                t,
+            });
+        }
+        r
+    }
+
+    fn reveal_times(r: &Rehearsal) -> Vec<(String, f64)> {
+        r.events
+            .iter()
+            .map(|e| match e {
+                TimelineEvent::Reveal { element_id, t } => (element_id.clone(), *t),
+                other => (other.kind_str().to_string(), other.time()),
+            })
+            .collect()
+    }
+
     #[test]
-    fn meta_mirrors_rehearsal() {
-        let mut r = Rehearsal::new("r1", "演练 01", "p1");
+    fn move_event_keeps_sorted_and_returns_new_index() {
+        let mut r = editing_rehearsal();
+        // 把第 0 个（a @2.0）拖到 25.0 → 应该排到最后，新下标是 2
+        let new_index = r.move_event(0, 25.0);
+        assert_eq!(new_index, 2);
+        assert!(crate::timeline::is_sorted(&r.events));
+        assert_eq!(
+            reveal_times(&r),
+            vec![
+                ("b".to_string(), 8.0),
+                ("c".to_string(), 20.0),
+                ("a".to_string(), 25.0),
+            ]
+        );
+        // 再拖到最前面
+        let new_index = r.move_event(2, 0.5);
+        assert_eq!(new_index, 0);
+        assert!(crate::timeline::is_sorted(&r.events));
+        assert_eq!(reveal_times(&r)[0], ("a".to_string(), 0.5));
+    }
+
+    #[test]
+    fn move_event_is_stable_for_equal_keys() {
+        let mut r = Rehearsal::new("r1", "演练", "p1");
+        // 同一时刻的 Reveal / Hide：类型次序仍然是 出现 → 消失
+        r.push_event(TimelineEvent::Reveal {
+            element_id: "a".into(),
+            t: 1.0,
+        });
+        r.push_event(TimelineEvent::Hide {
+            element_id: "a".into(),
+            t: 1.0,
+        });
+        r.push_event(TimelineEvent::Reveal {
+            element_id: "b".into(),
+            t: 5.0,
+        });
+        // 把 b 拖到 a 所在的 t=1.0：同 (t, 次序) 的排在已有的 Reveal 之后，
+        // 但仍要排在同 t 的 Hide 之前（否则"先出现再消失"会变成"先消失再出现"）
+        let idx = r.move_event(2, 1.0);
+        assert_eq!(idx, 1);
+        assert!(crate::timeline::is_sorted(&r.events));
+        let kinds: Vec<&str> = r.events.iter().map(|e| e.kind_str()).collect();
+        assert_eq!(kinds, vec!["reveal", "reveal", "hide"]);
+        match &r.events[1] {
+            TimelineEvent::Reveal { element_id, t } => {
+                assert_eq!(element_id, "b");
+                assert_eq!(*t, 1.0);
+            }
+            other => panic!("期望 Reveal，实际 {other:?}"),
+        }
+        // 越界下标不会 panic，原样返回
+        assert_eq!(r.move_event(99, 3.0), 99);
+    }
+
+    #[test]
+    fn remove_event_deletes_only_that_event() {
+        let mut r = editing_rehearsal();
+        let removed = r.remove_event(1).expect("下标 1 应该存在");
+        assert_eq!(removed.time(), 8.0);
+        assert!(matches!(removed, TimelineEvent::Reveal { element_id, .. } if element_id == "b"));
+        assert_eq!(r.events.len(), 2);
+        assert_eq!(r.element_reveal_time("b"), None);
+        assert_eq!(r.element_reveal_time("a"), Some(2.0));
+        assert_eq!(r.element_reveal_time("c"), Some(20.0));
+        // 越界安全
+        assert!(r.remove_event(9).is_none());
+        assert_eq!(r.events.len(), 2);
+    }
+
+    #[test]
+    fn meta_mirrors_rehearsal() {        let mut r = Rehearsal::new("r1", "演练 01", "p1");
         r.duration = 12.5;
         r.audio = Some(AudioRef::mic(16_000, 1, 16_000 * 12));
         r.strokes.push(Stroke::new("st1", "p1", "#000", 2.0));

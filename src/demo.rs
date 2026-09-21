@@ -32,6 +32,7 @@ const DEMO_SAMPLE_RATE: u32 = 16_000;
 
 /// 构造演示项目的**数据部分**（3 页 / 8 个元素 / 5 段讲稿）。
 pub fn build_demo_project() -> Project {
+    use crate::model::element::{AnimationKind, AnimationSpec};
     let mut p = Project::new("示例演讲：以讲话时间为主轴");
     p.page_size = Size::new(DEFAULT_PAGE_WIDTH, DEFAULT_PAGE_HEIGHT);
     p.pages.clear();
@@ -51,6 +52,9 @@ pub fn build_demo_project() -> Project {
     title.style.font_size = 64.0;
     title.style.bold = true;
     title.style.align = crate::model::TextAlign::Center;
+    // 注意：这个元素一开始就可见（没有被 Reveal），所以动效参数不参与求值——
+    // "没有事件就没有状态变化"，这是刻意的语义（见 README 动效说明）。
+    title.animation = AnimationSpec::default();
     let mut sub = Element::text(
         "el2",
         96.0,
@@ -62,8 +66,11 @@ pub fn build_demo_project() -> Project {
     sub.style.font_size = 30.0;
     sub.style.align = crate::model::TextAlign::Center;
     sub.hidden_by_default = true;
+    sub.animation = AnimationSpec::new(AnimationKind::SlideUp, 0.5);
     let mut fig = Element::image("el3", 340.0, 380.0, 600.0, 280.0, DEMO_ASSET_TIMELINE);
     fig.hidden_by_default = true;
+    // 图片用放大出现：视觉上最有"内容弹出来"的感觉
+    fig.animation = AnimationSpec::new(AnimationKind::ZoomPop, 0.45);
     page1.elements = vec![title, sub, fig];
 
     // ---------------- 第 2 页 ----------------
@@ -83,8 +90,10 @@ pub fn build_demo_project() -> Project {
     );
     body.style.font_size = 28.0;
     body.hidden_by_default = true;
+    body.animation = AnimationSpec::new(AnimationKind::SlideUp, 0.4);
     let mut fig2 = Element::image("el6", 200.0, 180.0, 880.0, 260.0, DEMO_ASSET_CANVAS);
     fig2.hidden_by_default = true;
+    fig2.animation = AnimationSpec::new(AnimationKind::ZoomPop, 0.45);
     page2.elements = vec![head, fig2, body];
 
     // ---------------- 第 3 页 ----------------
@@ -103,6 +112,8 @@ pub fn build_demo_project() -> Project {
     );
     b.hidden_by_default = true;
     b.style.font_size = 34.0;
+    // 硬切：用来演示"动效可以完全关掉"
+    b.animation = AnimationSpec::new(AnimationKind::None, 0.0);
     page3.elements = vec![a, b];
 
     p.pages = vec![page1, page2, page3];

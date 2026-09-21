@@ -15,14 +15,17 @@ use slint::{Model, ModelRc, SharedString, VecModel};
 use crate::audio::play::AudioPlayer;
 use crate::audio::record::MicRecorder;
 use crate::audio::Recorder;
+use crate::edit::{EditRecord, History};
 use crate::model::{
-    element::parse_hex_color, Element, ElementKind, Project, Rehearsal, Stroke, TextAlign,
+    element::{parse_hex_color, AnimationKind},
+    Element, ElementKind, Project, Rehearsal, Stroke, TextAlign,
 };
 use crate::model::script::ScriptLevel;
 use crate::storage::{ProjectHandle, Store};
 use crate::timeline::{
-    format_time, hit_test_stroke, hit_test_visible_element, next_hidden_element, normalize_peaks,
-    reveal_time, sort_events, waveform_peaks, PresentationState, TimelineEvent, TimelineInput,
+    approach, format_time, hit_test_appeared_element, hit_test_stroke, next_hidden_element,
+    normalize_peaks, reveal_time, script_font_px, script_row_height, script_scroll_offset,
+    sort_events, waveform_peaks, PresentationState, TimelineEvent, TimelineInput,
 };
 
 slint::include_modules!();
@@ -35,6 +38,19 @@ const WAVE_BINS: usize = 1000;
 const CLICK_SLOP: f64 = 6.0;
 /// 右下角改尺寸的感应范围（页面坐标单位）。
 const RESIZE_GRAB: f64 = 22.0;
+/// 时间轴刻度的命中半径（像素）。换算成秒后才与事件时间比较。
+const TICK_GRAB_PX: f64 = 8.0;
+/// 拖动刻度时的时间步进（秒）：0.01s 足够精细，又不会产生一堆无意义的浮点尾数。
+const TICK_STEP: f64 = 0.01;
+/// 动效时长的 ± 步进（秒）。
+const ANIM_STEP: f64 = 0.05;
+/// 讲稿自动滚动的每帧逼近系数与最小步进（px）。
+const SCROLL_FACTOR: f64 = 0.28;
+const SCROLL_MIN_STEP: f64 = 0.5;
+/// 判定"用户自己滚了"的阈值（px）：超过它就不再和手动浏览抢滚动条。
+const SCROLL_USER_TAKEOVER: f64 = 2.0;
+/// 讲稿面板可视高度上报为 0 时的兜底值（px）：默认面板 156px − 标题栏 34px。
+const MIN_SCRIPT_VIEWPORT: f64 = 122.0;
 
 const TRANSPARENT: slint::Color = slint::Color::from_argb_u8(0, 0, 0, 0);
 
@@ -120,6 +136,60 @@ struct PressInfo {
     at: Instant,
 }
 
+/// 时间轴刻度拖动中的状态。
+///
+/// 拖动期间**刻意不重排序** `events`：只把被拖的那个事件的 `t` 原地改掉，
+/// 让 `state_at` 立刻用新时间求值（画面/笔迹/讲稿实时预览）。因为
+/// `state_at` 与数组顺序无关，所以这不会算错；松手时再用
+/// [`crate::model::Rehearsal::move_event`] 归位一次，顺便拿到新下标。
+#[derive(Clone, Debug)]
+struct TickDrag {
+    /// 被拖事件在 `events` 中的下标（拖动期间稳定）。
+    index: usize,
+    /// 抓取偏移：`事件时间 - 按下处的指针时间`，保证刻度不会跳到指针下面。
+    grab_dt: f64,
+    /// 拖动开始时的原始时间：用来判断"其实没改动"，避免产生空撤销步骤。
+    orig_t: f64,
+}
+
+/// 讲稿自动滚动的运行状态。
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollState {
+    /// 我们当前认为的滚动位置（px，向下为正）。
+    current: f64,
+    /// 上一次写给 UI 的值（用来识别"用户自己滚了"）。
+    wrote: f64,
+    /// 上一次算出的目标位置。
+    target: f64,
+    /// 用户手动滚动后临时让位，直到当前段落变化再接管。
+    manual: bool,
+    /// 是否已经和 UI 的真实位置对齐过一次。
+    /// 刚打开自动滚动时（或切模式后）真实位置可能离 0 很远，
+    /// 那一帧不能误判成"用户抢了滚动条"。
+    synced: bool,
+}
+
+/// `--screenshot` 的开发用初始状态（只影响截图流程，不参与正常交互）。
+#[derive(Clone, Debug, Default)]
+pub struct ShotSetup {
+    /// 回放模式下把播放头定位到第几秒。
+    pub at: Option<f64>,
+    /// 展开右侧检查器。
+    pub inspector: bool,
+    /// 选中第几个时间轴事件（用于核对刻度选中态）。
+    pub tick: Option<usize>,
+    /// 展开讲稿自动滚动（回放模式默认关闭）。
+    pub autoscroll: bool,
+    /// 讲稿字号档位 0/1/2。
+    pub font: Option<i32>,
+    /// 讲稿档位 0=完整 1=提示 2=关键词。
+    pub level: Option<i32>,
+    /// 演讲模式下展开提词器。
+    pub teleprompter: bool,
+    /// 选中某个元素（显示它的动效配置）。
+    pub select: Option<String>,
+}
+
 pub struct AppState {
     ui: AppWindow,
     store: Store,
@@ -140,6 +210,22 @@ pub struct AppState {
     record_start: Instant,
     recording: bool,
     marked_sections: Vec<(String, f64)>,
+
+    // ---- 时间轴编辑（Review） ----
+    /// 当前选中的时间轴事件下标。
+    selected_event: Option<usize>,
+    tick_drag: Option<TickDrag>,
+    /// 时间轴轨道上是否按着鼠标（区分"拖动定位"与"路过"）。
+    track_pressed: bool,
+    /// 拖动开始时的事件快照，松手时连同结果一起入撤销栈。
+    pending_edit: Option<(Vec<TimelineEvent>, Option<usize>)>,
+    history: History,
+
+    // ---- 讲稿 / 提词器 ----
+    script_autoscroll: bool,
+    script_font_level: i32,
+    teleprompter: bool,
+    scroll: ScrollState,
 
     player: AudioPlayer,
 
@@ -181,6 +267,15 @@ impl AppState {
             record_start: Instant::now(),
             recording: false,
             marked_sections: Vec::new(),
+            selected_event: None,
+            tick_drag: None,
+            track_pressed: false,
+            pending_edit: None,
+            history: History::default(),
+            script_autoscroll: false,
+            script_font_level: 1,
+            teleprompter: false,
+            scroll: ScrollState::default(),
             player: AudioPlayer::open(),
             elements_model: Rc::new(VecModel::default()),
             strokes_model: Rc::new(VecModel::default()),
@@ -274,7 +369,8 @@ impl AppState {
     ///
     /// 四个模式共用同一套算法：
     /// - Create：`t = ∞`，永远显示终态，方便排版；
-    /// - Rehearse / Present：用 Live 的事件，同样 `t = ∞`（"已经发生的全部"）；
+    /// - Rehearse / Present：用 Live 的事件 + **当前讲话时间**（而不是 `∞`），
+    ///   这样刚触发的元素会真的播一遍动效（SPEC §17）；
     /// - Review：用 `t = 播放位置`，这才是真正的"按时间回放"。
     fn current_state(&self) -> PresentationState {
         match self.mode {
@@ -310,7 +406,7 @@ impl AppState {
                     events: &self.live.events,
                     start_page_index: self.live.start_page,
                 }
-                .state_at(f64::INFINITY)
+                .state_at(self.rec_time())
             }
         }
     }
@@ -322,6 +418,8 @@ impl AppState {
         self.refresh_script(&st, force);
         self.refresh_canvas_flags();
         self.refresh_page_highlight(&st);
+        self.refresh_ticks();
+        self.refresh_inspector();
     }
 
     /// 让左侧页面栏的高亮跟随「当前真正显示的那一页」。
@@ -409,6 +507,9 @@ impl AppState {
             if visible {
                 hash = hash.wrapping_add(0x9E37);
             }
+            // 出现进度也要进签名，否则播放中的淡入会被缓存成"不动"。
+            // 量化到 1/64：肉眼看不出的差别不重建模型，30fps 下依然连续。
+            hash = hash.wrapping_add((st.appearance(&el.id).clamp(0.0, 1.0) * 64.0) as u64);
             if self.selected.as_deref() == Some(el.id.as_str()) {
                 hash = hash.wrapping_add(0x51ED);
             }
@@ -480,6 +581,10 @@ impl AppState {
                 ghost: self.mode == Mode::Create && el.hidden_by_default,
                 trigger_label: SharedString::from(label.as_str()),
                 hint_only,
+                // 动效：只把"进度 + 类型"交给 UI，插值怎么用由 canvas.slint 决定
+                appearance: st.appearance(&el.id),
+                anim: SharedString::from(el.animation.kind.as_str()),
+                anim_seconds: el.animation.secs() as f32,
             });
         }
         self.elements_model.set_vec(rows);
@@ -594,6 +699,520 @@ impl AppState {
             .collect()
     }
 
+    // ==================== 时间轴编辑（SPEC §25 的「修改 → 再次演练」） ====================
+
+    /// 把 `rehearsal.events` 重新推给时间轴（含选中态）。
+    fn refresh_ticks(&mut self) {
+        let ticks = match &self.rehearsal {
+            Some(r) => ticks_for(r, self.selected_event),
+            None => Vec::new(),
+        };
+        self.ticks_model.set_vec(ticks);
+    }
+
+    /// 把检查器面板要显示的文本与开关状态推给 UI。
+    ///
+    /// 检查器是"当前选中了什么"的只读投影：这里只做投影，不做任何业务判断，
+    /// 因此不会出现"面板显示的时间"与"时间轴上的时间"不一致。
+    fn refresh_inspector(&mut self) {
+        // ---- 选中的时间轴事件 ----
+        let (label, time_label) = match (self.rehearsal.as_ref(), self.selected_event) {
+            (Some(r), Some(i)) => match r.events.get(i) {
+                Some(e) => (e.label(), format_time(e.time())),
+                None => (String::new(), String::new()),
+            },
+            _ => (String::new(), String::new()),
+        };
+        self.ui.set_has_event(!label.is_empty());
+        self.ui.set_event_label(SharedString::from(label.as_str()));
+        self.ui.set_event_time_label(SharedString::from(time_label.as_str()));
+        // 时间轴上选中刻度的气泡（位置换算成 0..1 归一化值）
+        let sel_x = match (self.rehearsal.as_ref(), self.selected_event) {
+            (Some(r), Some(i)) => r
+                .events
+                .get(i)
+                .map(|e| (e.time() / r.duration.max(1e-6)).clamp(0.0, 1.0) as f32),
+            _ => None,
+        };
+        self.ui.set_has_selection(sel_x.is_some());
+        self.ui.set_selection_x(sel_x.unwrap_or(0.0));
+        self.ui.set_selection_label(SharedString::from(label.as_str()));
+        self.ui.set_selection_time(SharedString::from(time_label.as_str()));
+
+        // ---- 撤销 / 重做 ----
+        let (can_undo, can_redo) = (self.history.can_undo(), self.history.can_redo());
+        self.ui.set_can_undo(can_undo);
+        self.ui.set_can_redo(can_redo);
+        let undo_label = self
+            .history
+            .undo_label()
+            .map(|s| format!("撤销：{s}"))
+            .unwrap_or_else(|| "撤销".to_string());
+        let redo_label = self
+            .history
+            .redo_label()
+            .map(|s| format!("重做：{s}"))
+            .unwrap_or_else(|| "重做".to_string());
+        self.ui.set_undo_label(SharedString::from(undo_label.as_str()));
+        self.ui.set_redo_label(SharedString::from(redo_label.as_str()));
+
+        // ---- 选中元素的动效配置 ----
+        let anim = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.handle.project().find_element(id))
+            .map(|(_, el)| el.animation)
+            .unwrap_or_default();
+        self.ui.set_has_element(self.selected.is_some());
+        self.ui.set_anim_kind(SharedString::from(anim.kind.as_str()));
+        self.ui
+            .set_anim_duration_label(SharedString::from(format!("{:.2}s", anim.secs()).as_str()));
+
+        // ---- 讲稿面板：字号 / 行高（自动滚动的几何量由这里唯一定义） ----
+        let level = self.ui.get_script_level();
+        self.ui.set_script_autoscroll(self.script_autoscroll);
+        self.ui.set_script_font_level(self.script_font_level);
+        self.ui
+            .set_script_font_px(script_font_px(level, self.script_font_level) as f32);
+        self.ui
+            .set_script_row_height(script_row_height(level, self.script_font_level) as f32);
+    }
+
+    /// 时间轴轨道上的指针事件。
+    ///
+    /// UI 只上报原始像素（`x` 与轨道宽度 `w`），像素→秒的换算、命中判定、
+    /// 拖动语义全部在这里，避免"UI 一套时间、"state_at" 另一套时间"。
+    ///
+    /// - 按在刻度附近（±`TICK_GRAB_PX`）→ 选中并开始拖动该事件；
+    /// - 按在别处 → 普通定位（seek）；
+    /// - 拖动中 → 只改事件时间并重画，**不 seek**（避免音频抖动）；
+    /// - 松手 → 排序归位、存盘、入撤销栈，并 seek 到新时间。
+    pub fn track_pointer(&mut self, kind: &str, x: f64, w: f64) {
+        if self.mode != Mode::Review {
+            return;
+        }
+        let Some(duration) = self.rehearsal.as_ref().map(|r| r.duration) else {
+            return;
+        };
+        if duration <= 0.0 || w <= 0.0 {
+            return;
+        }
+        let t_at = |x: f64| (x / w).clamp(0.0, 1.0) * duration;
+        match kind {
+            "down" => {
+                self.track_pressed = true;
+                let t = t_at(x);
+                let tol = TICK_GRAB_PX / w * duration;
+                match self.nearest_tick(t, tol) {
+                    Some(index) => self.begin_tick_drag(index, t),
+                    None => {
+                        // 空白处按下 = 定位；顺手取消刻度选中，避免"按了 Delete 删掉了别的东西"
+                        self.selected_event = None;
+                        self.pending_edit = None;
+                        self.seek(t);
+                        self.refresh_ticks();
+                    }
+                }
+            }
+            "move" => {
+                if !self.track_pressed {
+                    return;
+                }
+                match self.tick_drag.clone() {
+                    Some(d) => self.drag_tick(t_at(x) + d.grab_dt),
+                    None => self.seek(t_at(x)),
+                }
+            }
+            "up" => {
+                self.track_pressed = false;
+                if self.tick_drag.is_some() {
+                    self.end_tick_drag();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 离时间 `t` 最近、且在 `tol` 秒之内的事件下标。
+    fn nearest_tick(&self, t: f64, tol: f64) -> Option<usize> {
+        let r = self.rehearsal.as_ref()?;
+        r.events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, (e.time() - t).abs()))
+            .filter(|(_, d)| *d <= tol)
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+    }
+
+    fn begin_tick_drag(&mut self, index: usize, pointer_t: f64) {
+        let Some(found) = self.rehearsal.as_ref().and_then(|r| {
+            r.events
+                .get(index)
+                .map(|ev| (ev.time(), ev.label(), r.events.clone()))
+        }) else {
+            return;
+        };
+        let (orig_t, label, snapshot) = found;
+        // 拖动时先暂停播放：否则播放头在动，预览会"一边拖一边变"，看不清
+        if self.player.is_playing() {
+            self.player.pause();
+            self.ui.set_playing(false);
+        }
+        self.pending_edit = Some((snapshot, self.selected_event));
+        self.selected_event = Some(index);
+        self.tick_drag = Some(TickDrag {
+            index,
+            grab_dt: orig_t - pointer_t,
+            orig_t,
+        });
+        self.set_status(format!(
+            "拖动「{label}」调整出现时间（{}）· 松手生效 · Delete 删除",
+            format_time(orig_t)
+        ));
+        self.refresh(true);
+    }
+
+    /// 拖动中：原地改时间，不排序、不 seek，只让画面跟上。
+    fn drag_tick(&mut self, t: f64) {
+        let Some(d) = self.tick_drag.clone() else {
+            return;
+        };
+        let duration = self
+            .rehearsal
+            .as_ref()
+            .map(|r| r.duration)
+            .unwrap_or(0.0);
+        let snapped = (t.clamp(0.0, duration.max(0.0)) / TICK_STEP).round() * TICK_STEP;
+        let label = {
+            let Some(r) = self.rehearsal.as_mut() else {
+                return;
+            };
+            let Some(ev) = r.events.get_mut(d.index) else {
+                return;
+            };
+            ev.set_time(snapped);
+            ev.label()
+        };
+        // 实时预览：state_at 与事件顺序无关，所以这里不需要先排序
+        self.refresh(true);
+        self.set_status(format!("「{label}」→ {}", format_time(snapped)));
+    }
+
+    /// 松手：排序归位 → 存盘 → 记入撤销栈 → seek 到新时间。
+    fn end_tick_drag(&mut self) {
+        let Some(d) = self.tick_drag.take() else {
+            return;
+        };
+        let Some(r) = self.rehearsal.as_mut() else {
+            return;
+        };
+        let Some(new_t) = r.events.get(d.index).map(|e| e.time()) else {
+            return;
+        };
+        // 归位并拿到新下标（排序会改变下标，选中态必须跟着走）
+        let index = r.move_event(d.index, new_t);
+        self.selected_event = Some(index);
+        let label = r.events.get(index).map(|e| e.label()).unwrap_or_default();
+
+        if (new_t - d.orig_t).abs() < TICK_STEP / 2.0 {
+            // 没真的改动：不入栈，避免"撤销一次什么都没发生"
+            self.pending_edit = None;
+            self.set_status(format!("「{label}」时间未变（{}）", format_time(new_t)));
+        } else {
+            self.push_edit(
+                format!("移动「{label}」"),
+                format!(
+                    "「{label}」{} → {}（Ctrl+Z 撤销）",
+                    format_time(d.orig_t),
+                    format_time(new_t)
+                ),
+            );
+        }
+        // 松手才 seek：拖动期间不碰音频，避免爆音与抖动
+        self.player.seek(new_t);
+        self.ui.set_position(new_t as f32);
+        let label_txt = format_time(new_t);
+        self.last_position_label = label_txt.clone();
+        self.ui.set_position_label(SharedString::from(label_txt.as_str()));
+        self.refresh(true);
+    }
+
+    /// 删除当前选中的事件（Reveal 被删掉后该元素在回放里就不再出现）。
+    pub fn delete_selected_event(&mut self) -> bool {
+        let Some(index) = self.selected_event else {
+            self.set_status("先在时间轴上点一个事件刻度，再按 Delete".into());
+            return false;
+        };
+        let Some(found) = self.rehearsal.as_ref().and_then(|r| {
+            r.events.get(index).map(|ev| (ev.label(), r.events.clone()))
+        }) else {
+            self.selected_event = None;
+            return false;
+        };
+        let (label, snapshot) = found;
+        self.pending_edit = Some((snapshot, self.selected_event));
+        if let Some(r) = self.rehearsal.as_mut() {
+            r.remove_event(index);
+        }
+        self.selected_event = None;
+        self.push_edit(
+            format!("删除「{label}」"),
+            format!("已删除「{label}」（Ctrl+Z 撤销）"),
+        );
+        // 播放头可能落在被删事件之后：画面会按新时间轴重算，不需要动音频
+        self.refresh(true);
+        true
+    }
+
+    /// 用 `pending_edit` 里的"编辑前快照"与当前状态组成一条撤销记录：
+    /// 入栈 + 立即写回磁盘 + 刷新 UI。
+    fn push_edit(&mut self, label: String, status: String) {
+        let Some((before, selected_before)) = self.pending_edit.take() else {
+            return;
+        };
+        if let Some(r) = self.rehearsal.as_ref() {
+            let after = r.events.clone();
+            let id = r.id.clone();
+            if before != after {
+                self.history.push(EditRecord::new(
+                    label,
+                    id,
+                    before,
+                    after,
+                    selected_before,
+                    self.selected_event,
+                ));
+            }
+        }
+        self.save_rehearsal_now();
+        self.set_status(status);
+        self.refresh(true);
+    }
+
+    /// 把当前演练写回 `rehearsals/<id>/rehearsal.json`（原子写入在存储层）。
+    fn save_rehearsal_now(&mut self) {
+        let Some(r) = self.rehearsal.clone() else {
+            return;
+        };
+        if let Err(e) = self.handle.save_rehearsal(&r) {
+            self.set_status(format!("保存演练失败：{e}"));
+        } else {
+            self.ui.set_rehearsal_count(self.handle.meta().len() as i32);
+        }
+    }
+
+    /// 撤销最近一次编辑。
+    pub fn undo(&mut self) -> bool {
+        let Some(rec) = self.history.undo() else {
+            self.set_status("没有可撤销的编辑".into());
+            return false;
+        };
+        self.apply_record(&rec, true);
+        self.set_status(format!("↶ 已撤销：{}", rec.label));
+        true
+    }
+
+    /// 重做最近一次撤销。
+    pub fn redo(&mut self) -> bool {
+        let Some(rec) = self.history.redo() else {
+            self.set_status("没有可重做的编辑".into());
+            return false;
+        };
+        self.apply_record(&rec, false);
+        self.set_status(format!("↷ 已重做：{}", rec.label));
+        true
+    }
+
+    /// 把一条记录应用回时间轴（`use_before` = 撤销，否则重做）。
+    ///
+    /// 恢复的是**整条事件序列的快照**，所以"撤销后与编辑前等价"是结构性保证，
+    /// 不依赖某个反向操作写得对不对。
+    fn apply_record(&mut self, rec: &EditRecord, use_before: bool) {
+        {
+            let Some(r) = self.rehearsal.as_mut() else {
+                return;
+            };
+            if r.id != rec.rehearsal_id {
+                // 历史属于另一次演练：丢掉不属于当前演练的记录，免得把别人的时间轴写进来
+                let current = r.id.clone();
+                self.history.retain_rehearsal(&current);
+                return;
+            }
+            r.events = if use_before {
+                rec.before.clone()
+            } else {
+                rec.after.clone()
+            };
+        }
+        let len = self.events_len();
+        self.selected_event = if use_before {
+            rec.selected_before
+        } else {
+            rec.selected_after
+        }
+        .filter(|i| *i < len);
+        self.save_rehearsal_now();
+        self.refresh(true);
+    }
+
+    fn events_len(&self) -> usize {
+        self.rehearsal.as_ref().map(|r| r.events.len()).unwrap_or(0)
+    }
+
+    // ==================== 元素动效配置（Create） ====================
+
+    /// Inspector 里点击动效类型。
+    pub fn set_animation_kind(&mut self, kind: &str) {
+        let Some(id) = self.selected.clone() else {
+            self.set_status("先在画布上选中一个元素".into());
+            return;
+        };
+        let k = AnimationKind::parse(kind);
+        // 按项目范围查找而不是只看当前页：选中态可能来自另一个页面
+        // （例如检查器在切页之后仍指向旧元素），否则会出现"点了没反应"。
+        if let Some(el) = self.handle.project_mut().find_element_mut(&id) {
+            el.set_animation_kind(k);
+        }
+        self.handle.project.touch();
+        let _ = self.handle.save();
+        // 缓存的元素签名要失效，否则模型不会重建
+        self.elem_sig = u64::MAX;
+        self.set_status(format!("元素 {id} 的出现动效：{}", k.label()));
+        self.refresh(true);
+    }
+
+    /// Inspector 里的 ± 调整动效时长（按 `ANIM_STEP` 对齐，避免浮点尾数）。
+    pub fn nudge_animation_duration(&mut self, delta: f64) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let mut now = 0.0;
+        if let Some(el) = self.handle.project_mut().find_element_mut(&id) {
+            let stepped = ((el.animation.secs() + delta) / ANIM_STEP).round() * ANIM_STEP;
+            el.set_animation_duration(stepped);
+            now = el.animation.secs();
+        }
+        self.handle.project.touch();
+        let _ = self.handle.save();
+        self.elem_sig = u64::MAX;
+        self.set_status(format!("元素 {id} 的动效时长：{now:.2}s"));
+        self.refresh(true);
+    }
+
+    // ==================== 讲稿自动滚动 / 提词器 ====================
+
+    pub fn set_script_autoscroll(&mut self, on: bool) {
+        self.script_autoscroll = on;
+        // 重新开启时不要从"用户上次手动滚到的位置"继续，直接回到当前句
+        self.scroll = ScrollState::default();
+        self.set_status(if on {
+            "讲稿自动滚动：开（当前句会停留在面板顶部）".into()
+        } else {
+            "讲稿自动滚动：关（可自由滚动浏览）".into()
+        });
+        self.refresh(true);
+    }
+
+    pub fn toggle_script_autoscroll(&mut self) {
+        let v = !self.script_autoscroll;
+        self.set_script_autoscroll(v);
+    }
+
+    /// 讲稿字号档位 0=小 1=中 2=大。
+    pub fn set_script_font_level(&mut self, level: i32) {
+        self.script_font_level = level.clamp(0, 2);
+        let name = ["小", "中", "大"][self.script_font_level as usize];
+        self.set_status(format!("讲稿字号：{name}"));
+        // 行高变了，自动滚动的目标也要重算
+        self.script_sig = (-1, -1, -1);
+        self.scroll = ScrollState::default();
+        self.refresh(true);
+    }
+
+    /// 演讲模式的「提词器」：展开讲稿面板 + 自动滚动 + 大字 + 提示档。
+    pub fn toggle_teleprompter(&mut self) {
+        self.teleprompter = !self.teleprompter;
+        self.ui.set_teleprompter_open(self.teleprompter);
+        if self.teleprompter {
+            self.ui.set_script_open(true);
+            self.script_font_level = 2;
+            self.script_autoscroll = true;
+            self.ui.set_script_level(1);
+            self.scroll = ScrollState::default();
+            self.set_status("提词器：大字 + 自动滚动；再点一次可隐藏".into());
+        } else {
+            self.set_status("已隐藏提词器".into());
+        }
+        self.script_sig = (-1, -1, -1);
+        self.refresh(true);
+    }
+
+    /// 当前段落在讲稿面板里的目标滚动位置（px，向下为正）。
+    ///
+    /// 视图高度由 `ui/script_panel.slint` 上报（面板高度 − 标题栏），
+    /// 行高由 `timeline::script_row_height` 唯一决定：两边不会各算一套。
+    /// 上报值为 0 时（窗口还没布局：自检、首帧）用一个下限兜底——
+    /// 宁可高估，因为 Flickable 自己会把超出范围的位置钳在底部。
+    fn script_scroll_target(&self, st: &PresentationState) -> f64 {
+        let Some(index) = st.section_index else {
+            return 0.0;
+        };
+        let level = self.ui.get_script_level();
+        let rows = self.handle.project().script.sections.len();
+        let row_h = script_row_height(level, self.script_font_level);
+        let viewport = (self.ui.get_script_viewport_h().max(0.0) as f64).max(MIN_SCRIPT_VIEWPORT);
+        script_scroll_offset(index, rows, row_h, viewport)
+    }
+
+    /// 每帧推进自动滚动：目标只在"当前段落 / 字号 / 面板高度"变化时改变，
+    /// 位置每帧向目标逼近一小步，所以拖动时间轴时是一条连续位移而不是硬跳。
+    fn tick_script_scroll(&mut self) {
+        if self.mode == Mode::Create || !self.script_autoscroll || !self.ui.get_script_open() {
+            return;
+        }
+        let st = self.current_state();
+        let target = self.script_scroll_target(&st);
+        // UI 的真实位置（Flickable 的 content-y 向下为负，这里统一成"向下为正"）
+        let actual = -(self.ui.get_script_content_y() as f64);
+        if !self.scroll.synced {
+            // 第一帧：以真实位置为起点（用户可能在打开自动滚动之前就滚走了）
+            self.scroll.current = actual;
+            self.scroll.wrote = actual;
+            self.scroll.synced = true;
+        } else if (actual - self.scroll.wrote).abs() > SCROLL_USER_TAKEOVER {
+            if self.scroll.manual {
+                // 已经在让位：等讲到了新的一段再接管
+                if (target - self.scroll.target).abs() > 0.5 {
+                    self.scroll.manual = false;
+                    self.scroll.current = actual;
+                }
+                self.scroll.target = target;
+                return;
+            }
+            // 用户自己滚了：临时让位，别抢滚动条
+            self.scroll.manual = true;
+            self.scroll.target = target;
+            return;
+        } else if self.scroll.manual {
+            // 让位中且目标变了（说明段落推进了）→ 重新接管
+            if (target - self.scroll.target).abs() > 0.5 {
+                self.scroll.manual = false;
+                self.scroll.current = actual;
+            } else {
+                self.scroll.target = target;
+                return;
+            }
+        }
+        self.scroll.current = approach(self.scroll.current, target, SCROLL_FACTOR, SCROLL_MIN_STEP);
+        // 只在真的变了的时候写回，避免每帧都触发 Slint 的重新布局
+        if (self.scroll.current - self.scroll.wrote).abs() > 0.01 {
+            self.scroll.wrote = self.scroll.current;
+            self.ui.set_script_content_y(-self.scroll.current as f32);
+        }
+        self.scroll.target = target;
+    }
+
     // ==================== 模式切换 ====================
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -605,6 +1224,11 @@ impl AppState {
         self.press = None;
         self.selected = None;
         self.editing = None;
+        // 事件编辑只在回放模式进行：切模式时清掉拖动/选中态，避免残留
+        self.tick_drag = None;
+        self.track_pressed = false;
+        self.pending_edit = None;
+        self.selected_event = None;
         self.ui.set_editing_id(SharedString::default());
         self.ui.set_mode(mode.to_slint());
         self.ui.set_playing(false);
@@ -622,6 +1246,10 @@ impl AppState {
                 let first = project.script.sections.first().map(|s| s.id.clone());
                 self.live = Live::fresh(project.current_page, &page_id, first.as_deref());
                 self.rehearsal = None;
+                self.history.clear();
+                self.scroll = ScrollState::default();
+                // 演练时讲稿要跟着走：默认打开自动滚动（用户可随时关掉）
+                self.script_autoscroll = true;
                 self.ui.set_rehearsal_name(SharedString::default());
                 self.ui.set_rehearsal_count(0);
                 self.waveform_reset();
@@ -635,11 +1263,14 @@ impl AppState {
                         self.load_rehearsal_into_player(r);
                     }
                 }
+                self.script_autoscroll = false; // 回放默认不抢滚动条：手动浏览优先
+                self.scroll = ScrollState::default();
                 if self.rehearsal.is_some() {
                     self.player.seek(0.0);
                     self.ui.set_position(0.0);
                     self.set_status(
-                        "回放模式：拖时间轴同步画面/笔迹/讲稿；点元素或笔迹跳回当时的话".into(),
+                        "回放模式：拖时间轴同步画面/笔迹/讲稿；拖刻度改时间 · Delete 删除 · Ctrl+Z 撤销"
+                            .into(),
                     );
                 } else {
                     self.set_status("还没有演练记录：先去「演练」录一次".into());
@@ -650,6 +1281,8 @@ impl AppState {
                 let project = self.handle.project();
                 let page_id = project.current_page_id();
                 self.live = Live::fresh(project.current_page, &page_id, None);
+                self.script_autoscroll = true;
+                self.scroll = ScrollState::default();
                 self.set_status("演讲模式：←/→ 翻页，1-9 / 空格 触发元素出现（不录音）".into());
             }
         }
@@ -819,6 +1452,10 @@ impl AppState {
         // 录完直接进入回放，形成「录 → 看 → 改 → 再录」闭环
         self.mode = Mode::Review;
         self.ui.set_mode(Mode::Review.to_slint());
+        // 回放模式的自动滚动默认关闭（要提词器效果可在讲稿面板里打开）
+        self.script_autoscroll = false;
+        self.selected_event = None;
+        self.tick_drag = None;
         if let Ok(r) = self.handle.load_rehearsal(&id) {
             self.load_rehearsal_into_player(r);
         }
@@ -829,7 +1466,6 @@ impl AppState {
     fn load_rehearsal_into_player(&mut self, r: Rehearsal) {
         let audio = r.audio.clone();
         let duration = r.duration;
-        self.ticks_model.set_vec(ticks_for(&r));
         self.ui.set_rehearsal_count(self.handle.meta().len() as i32);
         let title = format!("{} · {}", r.name, r.created_at_display());
         self.ui.set_rehearsal_name(SharedString::from(title.as_str()));
@@ -856,9 +1492,19 @@ impl AppState {
         self.ui
             .set_duration_label(SharedString::from(format_time(effective).as_str()));
         self.ui.set_duration(effective as f32);
+        // 换了一次演练：刻度选中失效；撤销历史按演练 id 过滤（切回去还能撤销）
+        self.selected_event = None;
+        self.tick_drag = None;
+        self.pending_edit = None;
+        self.scroll = ScrollState::default();
+        // 元素渲染签名与演练无关，但选中框/外观可能变了，统一失效一次最省心
+        self.elem_sig = u64::MAX;
+        let rid = r.id.clone();
         self.rehearsal = Some(r);
+        self.history.retain_rehearsal(&rid);
         self.stroke_sig = usize::MAX;
         self.script_sig = (-1, -1, -1);
+        self.refresh_ticks();
     }
 
     fn rebuild_waveform(&mut self, path: &Path) {
@@ -1061,7 +1707,7 @@ impl AppState {
             project
                 .pages
                 .get(st.page_index)
-                .and_then(|p| hit_test_visible_element(p, &st, x, y))
+                .and_then(|p| hit_test_appeared_element(p, &st, x, y))
         };
         match hit {
             Some(id) => {
@@ -1173,7 +1819,7 @@ impl AppState {
             let Some(page) = project.pages.get(st.page_index) else {
                 return;
             };
-            let el = hit_test_visible_element(page, &st, x, y);
+            let el = hit_test_appeared_element(page, &st, x, y);
             let stroke = self
                 .rehearsal
                 .as_ref()
@@ -1235,7 +1881,7 @@ impl AppState {
             project
                 .pages
                 .get(st.page_index)
-                .and_then(|p| hit_test_visible_element(p, &st, x, y))
+                .and_then(|p| hit_test_appeared_element(p, &st, x, y))
         };
         if let Some(id) = hit {
             let is_text = self
@@ -1252,6 +1898,18 @@ impl AppState {
         } else {
             self.create_text_at(x, y);
         }
+    }
+
+    /// 选中一个元素（画布点击、检查器、自检都走这里）。
+    ///
+    /// 同时让画布渲染签名失效：选中框与动效配置面板都依赖它。
+    pub fn select_element(&mut self, id: &str) {
+        if self.handle.project().find_element(id).is_none() {
+            return;
+        }
+        self.selected = Some(id.to_string());
+        self.elem_sig = u64::MAX;
+        self.refresh(true);
     }
 
     pub fn begin_edit(&mut self, id: &str) {
@@ -1732,6 +2390,17 @@ impl AppState {
                     let _ = self.handle.save();
                     self.set_status("已保存到 project.json".into());
                 }
+                // 撤销 / 重做（Ctrl+Shift+Z 与 Ctrl+Y 都是重做）
+                "z" => {
+                    if shift {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                }
+                "y" => {
+                    self.redo();
+                }
                 _ => {}
             }
             return;
@@ -1762,6 +2431,20 @@ impl AppState {
             }
             "\u{F702}" | "\u{F700}" => {
                 self.next_page(-1);
+                return;
+            }
+            // Delete / Backspace：删掉时间轴上选中的事件；
+            // 制作模式下没有选中事件时，退回"删除选中元素"（与检查器里的按钮同义）。
+            // 刻意不在回放模式里删元素：那里的"选中"是点击跳转的副产物，
+            // 用户想删的是刻度，不是元素。
+            "\u{7f}" | "\u{8}" => {
+                if self.selected_event.is_some() {
+                    self.delete_selected_event();
+                } else if self.selected.is_some() && self.mode == Mode::Create {
+                    self.delete_selected();
+                } else {
+                    self.set_status("先在时间轴上点一个事件刻度，或用鼠标选中一个元素".into());
+                }
                 return;
             }
             _ => {}
@@ -1841,6 +2524,8 @@ impl AppState {
             self.ui.set_playing(false);
             self.refresh(false);
         }
+        // 讲稿自动滚动：每帧只走一小步，目标不变时自然收敛并停住
+        self.tick_script_scroll();
     }
 
     /// 把模型句柄挂到 UI 上（必须在 `AppWindow::new()` 之后调用）。
@@ -1915,17 +2600,135 @@ impl AppState {
         self.ui.get_script_level()
     }
 
+    // ---- 时间轴编辑（自检要观察的内部状态） ----
+
+    /// 当前选中的时间轴事件下标。
+    pub fn selected_event(&self) -> Option<usize> {
+        self.selected_event
+    }
+
+    /// 当前演练的事件序列（等价于"时间轴的权威数据"）。
+    pub fn events(&self) -> Vec<TimelineEvent> {
+        self.rehearsal
+            .as_ref()
+            .map(|r| r.events.clone())
+            .unwrap_or_default()
+    }
+
+    /// `(可撤销步数, 可重做步数)`。
+    pub fn history_depth(&self) -> (usize, usize) {
+        self.history.depth()
+    }
+
+    /// 按任意时间求值（自检用它核对"编辑后 state_at 立刻跟上"）。
+    pub fn state_at_time(&self, t: f64) -> PresentationState {
+        match self.mode {
+            Mode::Rehearse | Mode::Present => {
+                let p = self.handle.project();
+                TimelineInput {
+                    pages: &p.pages,
+                    strokes: &self.live.strokes,
+                    script: &p.script,
+                    events: &self.live.events,
+                    start_page_index: self.live.start_page,
+                }
+                .state_at(t)
+            }
+            _ => compute_state(self.handle.project(), self.rehearsal.as_ref(), t),
+        }
+    }
+
+    /// 按元素 id 取出推给画布的渲染行（自检核对 appearance 真的到了 UI）。
+    pub fn element_visual(&self, id: &str) -> Option<ElementVisual> {
+        (0..self.elements_model.row_count())
+            .filter_map(|i| self.elements_model.row_data(i))
+            .find(|row| row.id.as_str() == id)
+    }
+
+    /// 讲稿自动滚动的 `(当前位置, 目标位置, 是否被用户接管)`。
+    pub fn scroll_state(&self) -> (f64, f64, bool) {
+        (self.scroll.current, self.scroll.target, self.scroll.manual)
+    }
+
+    pub fn teleprompter_open(&self) -> bool {
+        self.teleprompter
+    }
+
     /// 供冒烟测试/截图使用的自检信息。
     pub fn snapshot_info(&self) -> String {
         format!(
-            "mode={:?} elements={} strokes={} script={} pages={} status={}",
+            "mode={:?} elements={} strokes={} script={} pages={} events={} status={}",
             self.mode,
             self.elements_model.row_count(),
             self.strokes_model.row_count(),
             self.script_model.row_count(),
             self.pages_model.row_count(),
+            self.rehearsal.as_ref().map(|r| r.events.len()).unwrap_or(0),
             self.status
         )
+    }
+
+    // ==================== 开发用：截图初始状态 ====================
+
+    /// `--screenshot-setup` 用：把界面摆成指定状态后再截图。
+    ///
+    /// 只影响 `--screenshot` 这条开发链路，正常交互完全不走这里。
+    pub fn apply_shot_setup(&mut self, setup: &ShotSetup) {
+        if setup.inspector {
+            self.ui.set_inspector_open(true);
+        }
+        if let Some(level) = setup.level {
+            self.ui.set_script_level(level.clamp(0, 2));
+            self.script_sig = (-1, -1, -1);
+        }
+        if let Some(font) = setup.font {
+            self.set_script_font_level(font);
+        }
+        if let Some(id) = &setup.select {
+            if self.handle.project().find_element(id).is_some() {
+                self.selected = Some(id.clone());
+                self.elem_sig = u64::MAX;
+            }
+        }
+        if setup.teleprompter {
+            self.teleprompter = true;
+            self.ui.set_teleprompter_open(true);
+            self.ui.set_script_open(true);
+            self.script_autoscroll = true;
+            self.script_font_level = 2;
+            // 与 `toggle_teleprompter` 保持一致：提词器用「提示」档
+            if setup.level.is_none() {
+                self.ui.set_script_level(1);
+                self.script_sig = (-1, -1, -1);
+            }
+        }
+        if let Some(i) = setup.tick {
+            if i < self.events_len() {
+                self.selected_event = Some(i);
+            }
+        }
+        if setup.autoscroll {
+            self.script_autoscroll = true;
+        }
+        if let Some(t) = setup.at {
+            self.seek(t);
+        }
+        // 自动滚动的初始状态：直接把位置对齐到目标，避免截图时还在动画中
+        let target = {
+            let st = self.current_state();
+            self.script_scroll_target(&st)
+        };
+        self.scroll = ScrollState {
+            current: target,
+            wrote: target,
+            target,
+            manual: false,
+            synced: true,
+        };
+        if self.script_autoscroll {
+            self.ui.set_script_content_y(-target as f32);
+        }
+        self.refresh(true);
     }
 }
 
@@ -1936,14 +2739,18 @@ pub fn compute_state(project: &Project, rehearsal: Option<&Rehearsal>, t: f64) -
     TimelineInput::new(project, rehearsal).state_at(t)
 }
 
-/// 时间轴事件刻度。
-fn ticks_for(r: &Rehearsal) -> Vec<EventTick> {
+/// 时间轴事件刻度（`selected` 用于高亮当前选中的那一个）。
+fn ticks_for(r: &Rehearsal, selected: Option<usize>) -> Vec<EventTick> {
     let d = r.duration.max(1e-6);
     r.events
         .iter()
-        .map(|e| EventTick {
+        .enumerate()
+        .map(|(i, e)| EventTick {
             x: (e.time() / d) as f32,
             kind: SharedString::from(e.kind_str()),
+            selected: selected == Some(i),
+            label: SharedString::from(e.label().as_str()),
+            time_label: SharedString::from(format_time(e.time()).as_str()),
         })
         .collect()
 }
@@ -2062,12 +2869,15 @@ pub fn wire(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
         s.select_rehearsal(i);
     });
 
-    with_args!(on_seek, |s, t: f32| s.seek(t as f64));
     with_args!(on_page_select, |s, i: i32| s.select_page(i));
     with_args!(on_script_row_click, |s, i: i32| s.script_row_click(i));
     with_args!(on_script_level_set, |s, l: i32| {
         s.ui.set_script_level(l);
-        s.refresh_script_public();
+        s.script_sig = (-1, -1, -1);
+        s.scroll = ScrollState::default();
+        // 档位同时决定字号与行高（行高由 Rust 算给 UI），所以要走完整刷新，
+        // 否则面板里的行高会停在旧档位上，直到下一次刷新才追上。
+        s.refresh(true);
     });
     with_args!(on_project_select, |s, i: i32| s.select_project(i));
     with_args!(on_toolbar, |s, cmd: SharedString| s.toolbar(cmd.as_str()));
@@ -2080,17 +2890,36 @@ pub fn wire(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     with_args!(on_key_action, |s, text: SharedString, ctrl: bool, shift: bool| {
         s.key_action(text.as_str(), ctrl, shift)
     });
+
+    // ---- 时间轴编辑 ----
+    with_args!(on_track_pointer, |s, kind: SharedString, x: f32, w: f32| {
+        s.track_pointer(kind.as_str(), x as f64, w as f64)
+    });
+    simple!(on_event_delete, |s| {
+        s.delete_selected_event();
+    });
+    simple!(on_undo, |s| {
+        s.undo();
+    });
+    simple!(on_redo, |s| {
+        s.redo();
+    });
+
+    // ---- 元素动效 ----
+    with_args!(on_anim_set, |s, kind: SharedString| s.set_animation_kind(kind.as_str()));
+    with_args!(on_anim_duration, |s, delta: f32| s.nudge_animation_duration(delta as f64));
+
+    // ---- 讲稿自动滚动 / 提词器 ----
+    simple!(on_script_autoscroll_toggle, |s| s.toggle_script_autoscroll());
+    with_args!(on_script_font_set, |s, level: i32| s.set_script_font_level(level));
+    simple!(on_teleprompter_toggle, |s| s.toggle_teleprompter());
 }
 
-/// 宏在同模块内展开，私有方法可以直接调用；这两个小包装只是为了让
+/// 宏在同模块内展开，私有方法可以直接调用；这个小包装只是为了让
 /// `simple!` / `with_args!` 里的表达式读起来更清楚。
 impl AppState {
     pub fn set_status_public(&mut self, s: String) {
         self.set_status(s);
-    }
-    pub fn refresh_script_public(&mut self) {
-        let st = self.current_state();
-        self.refresh_script(&st, true);
     }
 }
 
@@ -2158,6 +2987,7 @@ pub fn run_screenshot(
     out: PathBuf,
     delay: Duration,
     crop: Option<(u32, u32, u32, u32)>,
+    setup: ShotSetup,
 ) -> Result<(), String> {
     let ui = AppWindow::new().map_err(|e| e.to_string())?;
     let state = make_state(&ui, store, handle);
@@ -2165,11 +2995,13 @@ pub fn run_screenshot(
 
     state.borrow_mut().set_mode(mode);
     if mode == Mode::Review {
+        // 默认停在中间；`--screenshot-setup at=<秒>` 可以精确定位到动效中途
         let dur = state.borrow().rehearsal.as_ref().map(|r| r.duration);
         if let Some(d) = dur {
             state.borrow_mut().seek(d * 0.5);
         }
     }
+    state.borrow_mut().apply_shot_setup(&setup);
     println!("[截图] {}", state.borrow().snapshot_info());
     ui.show().map_err(|e| e.to_string())?;
 

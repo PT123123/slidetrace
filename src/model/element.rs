@@ -3,6 +3,154 @@ use serde::{Deserialize, Serialize};
 /// 元素 id。使用可读字符串（`el3`）而不是 UUID，方便人工检查 project.json。
 pub type ElementId = String;
 
+/// 元素出现 / 消失的动效类型。
+///
+/// SPEC §17 把"动画"定义成**某个视觉内容在时间轴上的状态变化**，因此这里的
+/// 类型不是"播放器里的一段特效"，而是"`state_at(t)` 里 appearance 从 0 到 1 的
+/// 插值方式"：时间轴求值负责给出进度，UI 只负责把进度画出来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationKind {
+    /// 硬切：事件瞬间就完成（appearance 直接跳到 0 / 1，没有中间帧）。
+    None,
+    /// 淡入淡出。
+    Fade,
+    /// 自下轻微上移 + 淡入。
+    SlideUp,
+    /// 轻微放大 + 淡入。
+    ZoomPop,
+}
+
+impl Default for AnimationKind {
+    fn default() -> Self {
+        AnimationKind::Fade
+    }
+}
+
+impl AnimationKind {
+    /// 与 Slint 之间传递用的稳定短标识（`ui/canvas.slint` 按它选择变换方式）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnimationKind::None => "none",
+            AnimationKind::Fade => "fade",
+            AnimationKind::SlideUp => "slide_up",
+            AnimationKind::ZoomPop => "zoom_pop",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "none" => AnimationKind::None,
+            "slide_up" => AnimationKind::SlideUp,
+            "zoom_pop" => AnimationKind::ZoomPop,
+            _ => AnimationKind::Fade,
+        }
+    }
+
+    /// Inspector 里显示的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimationKind::None => "硬切",
+            AnimationKind::Fade => "淡入",
+            AnimationKind::SlideUp => "上移",
+            AnimationKind::ZoomPop => "放大",
+        }
+    }
+
+    /// Inspector 里可选的四种动效（顺序即 UI 顺序）。
+    pub const ALL: [AnimationKind; 4] = [
+        AnimationKind::None,
+        AnimationKind::Fade,
+        AnimationKind::SlideUp,
+        AnimationKind::ZoomPop,
+    ];
+}
+
+/// 默认动效时长（秒）。
+///
+/// 选 0.35s 是刻意的：旧项目文件没有 `animation` 字段，会被 `#[serde(default)]`
+/// 补成"淡入 0.35s"。比硬切更贴近 SPEC §17 的意图（内容"出现"而不是"闪一下"），
+/// 又短到不会让人等——真正需要绝对硬切的项目可以在 Inspector 里选「硬切」。
+pub const DEFAULT_ANIMATION_DURATION: f64 = 0.35;
+
+/// 元素的动效参数。**纯数据**：插值逻辑在 [`AnimationSpec::progress_in`] /
+/// [`AnimationSpec::progress_out`] 里，它们只依赖"事件发生后过了多久"，
+/// 因此 `state_at(t)` 依然是纯函数。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnimationSpec {
+    #[serde(default)]
+    pub kind: AnimationKind,
+    /// 动效时长（秒）。`<= 0` 与 `None` 等价：硬切。
+    #[serde(default = "default_animation_duration")]
+    pub duration: f64,
+}
+
+fn default_animation_duration() -> f64 {
+    DEFAULT_ANIMATION_DURATION
+}
+
+impl Default for AnimationSpec {
+    fn default() -> Self {
+        Self {
+            kind: AnimationKind::default(),
+            duration: DEFAULT_ANIMATION_DURATION,
+        }
+    }
+}
+
+impl AnimationSpec {
+    pub fn new(kind: AnimationKind, duration: f64) -> Self {
+        Self { kind, duration }
+    }
+
+    /// 归一化时长：负数 / NaN / 无穷 → 0（0 表示硬切）。
+    pub fn secs(&self) -> f64 {
+        if !self.duration.is_finite() {
+            0.0
+        } else {
+            self.duration.max(0.0)
+        }
+    }
+
+    /// 是否硬切（`None` 或时长为 0）。
+    pub fn is_instant(&self) -> bool {
+        self.kind == AnimationKind::None || self.secs() <= f64::EPSILON
+    }
+
+    /// **出现进度**：`dt` = 当前时间 − Reveal 事件时间（`dt < 0` 视为 0）。
+    ///
+    /// 语义边界（单测逐个钉住）：
+    /// - `dt < 0`（事件还没发生）→ 0.0
+    /// - `dt = 0`（事件瞬间）→ 0.0（动效刚开始），但硬切直接是 1.0
+    /// - `0 < dt < duration` → `dt / duration` 线性插值
+    /// - `dt >= duration`（动效结束）→ 1.0
+    pub fn progress_in(&self, dt: f64) -> f32 {
+        if self.is_instant() {
+            return if dt >= 0.0 { 1.0 } else { 0.0 };
+        }
+        if !dt.is_finite() {
+            return if dt > 0.0 { 1.0 } else { 0.0 };
+        }
+        (dt / self.secs()).clamp(0.0, 1.0) as f32
+    }
+
+    /// **退场进度**：`dt` = 当前时间 − Hide 事件时间（`dt < 0` 视为 0）。
+    ///
+    /// 与 [`AnimationSpec::progress_in`] 对称：事件是"过渡的起点"，所以
+    /// - `dt = 0`（Hide 瞬间）→ 1.0（此刻还完全看得见）
+    /// - `dt >= duration` → 0.0（已经看不见）
+    /// - 硬切：`dt = 0` 就已经是 0.0
+    pub fn progress_out(&self, dt: f64) -> f32 {
+        if self.is_instant() {
+            return if dt >= 0.0 { 0.0 } else { 1.0 };
+        }
+        if !dt.is_finite() {
+            return if dt > 0.0 { 0.0 } else { 1.0 };
+        }
+        (1.0 - dt / self.secs()).clamp(0.0, 1.0) as f32
+    }
+}
+
 /// 元素的**空间**描述。时间维度一律由 `TimelineEvent` 承担。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Element {
@@ -20,6 +168,9 @@ pub struct Element {
     /// 录制开始时是否默认隐藏。`true` 表示"必须按快捷键才会出现"。
     #[serde(default)]
     pub hidden_by_default: bool,
+    /// 出现 / 消失的动效。旧项目文件没有这个字段 → 默认「淡入 0.35s」。
+    #[serde(default)]
+    pub animation: AnimationSpec,
 }
 
 impl Element {
@@ -34,6 +185,7 @@ impl Element {
             z: 0,
             style: ElementStyle::default(),
             hidden_by_default: true,
+            animation: AnimationSpec::default(),
         }
     }
 
@@ -55,6 +207,7 @@ impl Element {
             z: 0,
             style: ElementStyle::default(),
             hidden_by_default: true,
+            animation: AnimationSpec::default(),
         }
     }
 
@@ -94,6 +247,32 @@ impl Element {
         self.w = self.w.max(min_w);
         self.h = self.h.max(min_h);
     }
+
+    /// 该元素出现 / 消失时使用的动效参数。
+    pub fn animation(&self) -> AnimationSpec {
+        self.animation
+    }
+
+    pub fn set_animation_kind(&mut self, kind: AnimationKind) {
+        self.animation.kind = kind;
+    }
+
+    /// 设置动效时长并对上限做钳制（Inspector 的 ± 按钮不走任意输入）。
+    pub fn set_animation_duration(&mut self, secs: f64) {
+        self.animation.duration = clamp_animation_duration(secs);
+    }
+}
+
+/// 动效时长的合法区间（秒）：太短看不见，太长会拖慢节奏。
+pub const MIN_ANIMATION_DURATION: f64 = 0.0;
+pub const MAX_ANIMATION_DURATION: f64 = 3.0;
+
+/// 把任意时长钳到 `[0, 3]`，并对 NaN 兜底。
+pub fn clamp_animation_duration(secs: f64) -> f64 {
+    if !secs.is_finite() {
+        return DEFAULT_ANIMATION_DURATION;
+    }
+    secs.clamp(MIN_ANIMATION_DURATION, MAX_ANIMATION_DURATION)
 }
 
 /// 元素类型。`Shape` 是 V1 预留的扩展位（SPEC §17 的 Temporal Visual Event 未来可覆盖箭头/高亮）。
@@ -197,5 +376,131 @@ mod tests {
         e.h = 0.0;
         e.clamp_size(4.0, 4.0);
         assert_eq!((e.w, e.h), (4.0, 4.0));
+    }
+
+    // ---------- 动效（验收标准：出现进度插值含边界） ----------
+
+    #[test]
+    fn animation_default_is_fade_with_reasonable_duration() {
+        let d = AnimationSpec::default();
+        assert_eq!(d.kind, AnimationKind::Fade);
+        assert_eq!(d.duration, DEFAULT_ANIMATION_DURATION);
+        // 新建元素默认带上它，Inspector 与回放才有东西可用
+        assert_eq!(Element::text("a", 0., 0., 1., 1., "x").animation(), d);
+        assert_eq!(
+            Element::image("b", 0., 0., 1., 1., "p.png").animation(),
+            d
+        );
+    }
+
+    #[test]
+    fn animation_kind_string_roundtrip() {
+        for k in AnimationKind::ALL {
+            assert_eq!(AnimationKind::parse(k.as_str()), k);
+            assert!(!k.label().is_empty());
+        }
+        // 未知字符串退化为默认值，而不是 panic（UI 传错也不会崩）
+        assert_eq!(AnimationKind::parse("nope"), AnimationKind::Fade);
+        assert_eq!(AnimationKind::parse(""), AnimationKind::Fade);
+    }
+
+    #[test]
+    fn progress_in_boundaries() {
+        let a = AnimationSpec::new(AnimationKind::Fade, 0.4);
+        // 事件之前
+        assert_eq!(a.progress_in(-1.0), 0.0);
+        assert_eq!(a.progress_in(-1e-9), 0.0);
+        // 事件瞬间：动效刚开始
+        assert_eq!(a.progress_in(0.0), 0.0);
+        // 中途：线性插值
+        assert!((a.progress_in(0.2) - 0.5).abs() < 1e-6);
+        assert!((a.progress_in(0.1) - 0.25).abs() < 1e-6);
+        // 动效结束（含正好结束的那一刻）
+        assert_eq!(a.progress_in(0.4), 1.0);
+        assert_eq!(a.progress_in(10.0), 1.0);
+        // 不会被插值到区间外
+        assert!((0.0..=1.0).contains(&a.progress_in(0.3999)));
+    }
+
+    #[test]
+    fn progress_out_boundaries() {
+        let a = AnimationSpec::new(AnimationKind::Fade, 0.4);
+        // 事件之前（还没开始消失）
+        assert_eq!(a.progress_out(-1.0), 1.0);
+        // Hide 瞬间：此刻还完全看得见，然后才开始退场
+        assert_eq!(a.progress_out(0.0), 1.0);
+        assert!((a.progress_out(0.2) - 0.5).abs() < 1e-6);
+        assert_eq!(a.progress_out(0.4), 0.0);
+        assert_eq!(a.progress_out(100.0), 0.0);
+    }
+
+    #[test]
+    fn instant_animation_is_a_hard_cut() {
+        for a in [
+            AnimationSpec::new(AnimationKind::None, 0.35),
+            AnimationSpec::new(AnimationKind::Fade, 0.0),
+            AnimationSpec::new(AnimationKind::Fade, -1.0),
+            AnimationSpec::new(AnimationKind::SlideUp, f64::NAN),
+        ] {
+            assert!(a.is_instant(), "{a:?} 应视为硬切");
+            // 硬切：事件瞬间就已经完成，没有中间帧
+            assert_eq!(a.progress_in(0.0), 1.0);
+            assert_eq!(a.progress_in(0.001), 1.0);
+            assert_eq!(a.progress_out(0.0), 0.0);
+        }
+        // 事件之前仍然是"没出现 / 还看得见"
+        let none = AnimationSpec::new(AnimationKind::None, 0.35);
+        assert_eq!(none.progress_in(-0.001), 0.0);
+        assert_eq!(none.progress_out(-0.001), 1.0);
+    }
+
+    #[test]
+    fn animation_duration_is_clamped() {
+        assert_eq!(clamp_animation_duration(5.0), MAX_ANIMATION_DURATION);
+        assert_eq!(clamp_animation_duration(-2.0), 0.0);
+        assert_eq!(clamp_animation_duration(f64::NAN), DEFAULT_ANIMATION_DURATION);
+        let mut e = Element::text("a", 0., 0., 1., 1., "x");
+        e.set_animation_kind(AnimationKind::ZoomPop);
+        e.set_animation_duration(99.0);
+        assert_eq!(e.animation().kind, AnimationKind::ZoomPop);
+        assert_eq!(e.animation().duration, MAX_ANIMATION_DURATION);
+    }
+
+    /// 回归：旧 project.json 里没有 `animation` 字段，必须仍然能读，且落到默认动效。
+    #[test]
+    fn legacy_element_json_without_animation_loads() {
+        let legacy = r#"{
+            "id": "el1",
+            "kind": { "type": "text", "text": "旧文字" },
+            "x": 10.0, "y": 20.0, "w": 100.0, "h": 40.0
+        }"#;
+        let el: Element = serde_json::from_str(legacy).expect("旧格式元素应能反序列化");
+        assert_eq!(el.text_content(), Some("旧文字"));
+        assert_eq!(el.z, 0);
+        assert!(!el.hidden_by_default);
+        assert_eq!(el.animation, AnimationSpec::default());
+
+        // 显式写了但只写了 kind（缺少 duration）也要能读
+        let partial = r#"{
+            "id": "el2",
+            "kind": { "type": "image", "asset": "a.png" },
+            "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0,
+            "animation": { "kind": "none" }
+        }"#;
+        let el2: Element = serde_json::from_str(partial).unwrap();
+        assert_eq!(el2.animation.kind, AnimationKind::None);
+        assert_eq!(el2.animation.duration, DEFAULT_ANIMATION_DURATION);
+    }
+
+    /// 动效参数也要能无损往返（否则存盘一次动效就丢了）。
+    #[test]
+    fn animation_survives_json_roundtrip() {
+        let mut el = Element::text("el1", 0., 0., 10., 10., "x");
+        el.set_animation_kind(AnimationKind::SlideUp);
+        el.set_animation_duration(0.6);
+        let text = serde_json::to_string(&el).unwrap();
+        let back: Element = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, el);
+        assert!(text.contains("slide_up"));
     }
 }

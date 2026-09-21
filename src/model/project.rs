@@ -159,6 +159,16 @@ impl Project {
         })
     }
 
+    /// 全项目范围内查找元素（可变）。
+    ///
+    /// 检查器改的是"当前选中的元素"，而选中态可能来自另一个页面
+    /// （例如切页之后），所以这里刻意不在当前页里找。
+    pub fn find_element_mut(&mut self, element_id: &str) -> Option<&mut super::Element> {
+        self.pages
+            .iter_mut()
+            .find_map(|p| p.element_mut(element_id))
+    }
+
     pub fn asset(&self, name: &str) -> Option<&AssetRef> {
         self.assets.iter().find(|a| a.name == name)
     }
@@ -211,5 +221,26 @@ mod tests {
     #[test]
     fn slug_comes_from_name() {
         assert_eq!(Project::new("My Talk").id, "my-talk");
+    }
+
+    #[test]
+    fn find_element_spans_pages_and_handles_missing() {
+        let mut p = Project::new("Demo");
+        let pid = p.add_page();
+        p.page_mut(&pid)
+            .unwrap()
+            .elements
+            .push(Element::text("el9", 0.0, 0.0, 1.0, 1.0, "x"));
+        assert_eq!(p.find_element("el9").map(|(i, _)| i), Some(1));
+        assert!(p.find_element("nope").is_none());
+        // 可变查找：第 2 页的元素也能改到（检查器不依赖 current_page）
+        p.find_element_mut("el9").unwrap().set_text("改了");
+        assert_eq!(
+            p.pages[1].elements[0].text_content(),
+            Some("改了")
+        );
+        assert!(p.find_element_mut("nope").is_none());
+        p.find_element_mut("el9").unwrap().set_animation_duration(1.5);
+        assert_eq!(p.pages[1].elements[0].animation.secs(), 1.5);
     }
 }

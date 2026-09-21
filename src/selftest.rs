@@ -22,8 +22,11 @@ use std::rc::Rc;
 use slint::ComponentHandle;
 
 use crate::app::{AppMode, AppState, AppWindow, Mode};
+use crate::model::element::AnimationKind;
 use crate::storage::{ProjectHandle, Store};
-use crate::timeline::{nearest_stroke_time, reveal_time, TimelineEvent};
+use crate::timeline::{
+    hit_test_appeared_element, nearest_stroke_time, reveal_time, TimelineEvent,
+};
 
 struct Check {
     passed: usize,
@@ -221,6 +224,9 @@ pub fn run(store: Store, handle: ProjectHandle) -> Result<(), String> {
     println!("== 4. 停止录制 → 落盘为 Rehearsal ==");
     let rehearsal_id;
     {
+        // 停之前多录一会儿：动效需要一段"出现之后还在继续"的时间轴
+        // （动效时长比整段演练还长的录制，元素永远处于"没出现完"的状态）。
+        std::thread::sleep(std::time::Duration::from_millis(800));
         let mut s = state.borrow_mut();
         s.toggle_recording();
         c.ok(!s.is_recording(), "已停止录制", "-");
@@ -414,6 +420,492 @@ pub fn run(store: Store, handle: ProjectHandle) -> Result<(), String> {
             latest.id == rehearsal_id,
             "最新演练就是刚才录的那次",
             latest.id.clone(),
+        );
+    }
+
+    println!("== 9. 出现动效：state_at 给出 appearance（SPEC §17） ==");
+    {
+        // 这一段刻意切回**演示项目自带的那次演练**（36.5s、事件时间固定），
+        // 因为动效需要一个足够长的时间轴：刚录的那次只有几百毫秒，
+        // 动效还没走完时间轴就结束了，"动效中途/结束"两个边界根本摆不出来。
+        state.borrow_mut().set_mode(Mode::Review);
+        state.borrow_mut().select_rehearsal(0);
+        let (el_id, t_reveal, kind, dur) = {
+            let s = state.borrow();
+            let el_id = "el2".to_string();
+            let (_, el) = s.project().find_element(&el_id).ok_or("演示项目没有 el2")?;
+            let r = s.rehearsal().cloned().ok_or("没有载入演示演练")?;
+            let t = r.element_reveal_time(&el_id).ok_or("演示演练里 el2 没有 Reveal")?;
+            (el_id, t, el.animation.kind, el.animation.secs())
+        };
+        c.ok(
+            (t_reveal - 4.2).abs() < 1e-6 && kind == AnimationKind::SlideUp,
+            "演示演练：el2 在 4.2s 出现、动效为上移 0.5s",
+            format!("t={t_reveal} {kind:?}/{dur}s"),
+        );
+
+        // 事件之前 / 瞬间 / 中途 / 结束，四个边界的 appearance
+        let before = state.borrow().state_at_time(t_reveal - 0.05).appearance(&el_id);
+        let at = state.borrow().state_at_time(t_reveal).appearance(&el_id);
+        let mid = state
+            .borrow()
+            .state_at_time(t_reveal + dur * 0.5)
+            .appearance(&el_id);
+        let after = state
+            .borrow()
+            .state_at_time(t_reveal + dur + 0.05)
+            .appearance(&el_id);
+        c.ok(before == 0.0, "动效：事件之前 appearance == 0", before);
+        c.near(at as f64, 0.0, 1e-6, "动效：事件瞬间 appearance == 0（刚开始）");
+        c.near(mid as f64, 0.5, 0.02, "动效：中途线性插值到 50%");
+        c.ok(after == 1.0, "动效：动效结束后 appearance == 1", after);
+        // 事件语义没有被动效改掉：事件瞬间 is_visible 就已经是 true
+        c.ok(
+            state.borrow().state_at_time(t_reveal).is_visible(&el_id),
+            "动效：事件瞬间 is_visible 已为 true（appearance 与可见性是两回事）",
+            "-",
+        );
+        // 硬切元素（el8 配置为 None）在事件瞬间就是 1.0
+        let (el8_t, el8_at) = {
+            let s = state.borrow();
+            let t = s
+                .rehearsal()
+                .and_then(|r| r.element_reveal_time("el8"))
+                .ok_or("演示演练里 el8 没有 Reveal")?;
+            (t, s.state_at_time(t).appearance("el8"))
+        };
+        c.ok(
+            el8_at == 1.0,
+            "动效：硬切元素在事件瞬间 appearance == 1",
+            format!("el8 @ {el8_t}s"),
+        );
+
+        // 命中测试：动效中途不抢命中，完成后成为命中目标
+        let (cx, cy) = element_center(&state.borrow(), &el_id);
+        let (hit_mid, hit_done) = {
+            let s = state.borrow();
+            let st_mid = s.state_at_time(t_reveal + dur * 0.4);
+            let st_done = s.state_at_time(t_reveal + dur + 0.2);
+            let page = s
+                .project()
+                .pages
+                .get(st_mid.page_index)
+                .ok_or("当前页不存在")?;
+            (
+                hit_test_appeared_element(page, &st_mid, cx, cy),
+                hit_test_appeared_element(page, &st_done, cx, cy),
+            )
+        };
+        c.ok(
+            hit_mid.is_none(),
+            "命中测试：动效未完成时不抢命中（点击穿透）",
+            format!("{hit_mid:?}"),
+        );
+        c.ok(
+            hit_done.as_deref() == Some(el_id.as_str()),
+            "命中测试：动效完成后成为命中目标",
+            format!("{hit_done:?}"),
+        );
+
+        // UI 侧真的拿到了 appearance（不是只算出来放着）
+        state.borrow_mut().seek(t_reveal + dur * 0.5);
+        let vis_mid = state
+            .borrow()
+            .element_visual(&el_id)
+            .map(|v| v.appearance)
+            .unwrap_or(-1.0);
+        c.ok(
+            (0.0..1.0).contains(&vis_mid),
+            "渲染模型带着动效中间帧（appearance ∈ (0,1)）",
+            format!("{vis_mid:.3}"),
+        );
+        c.ok(
+            state
+                .borrow()
+                .element_visual(&el_id)
+                .map(|v| v.anim.as_str() == "slide_up")
+                .unwrap_or(false),
+            "渲染模型把动效类型交给了 UI",
+            "-",
+        );
+        state.borrow_mut().seek(t_reveal + dur + 0.2);
+        let vis_done = state
+            .borrow()
+            .element_visual(&el_id)
+            .map(|v| v.appearance)
+            .unwrap_or(-1.0);
+        c.ok(vis_done == 1.0, "动效结束后渲染模型 appearance == 1", vis_done);
+    }
+
+    println!("== 10. 时间轴事件编辑：拖动 / 删除 / 撤销重做 / 存盘 ==");
+    {
+        // 同样用演示演练：事件时间确定（el5 在 25.2s 出现），便于精确断言
+        state.borrow_mut().set_mode(Mode::Review);
+        state.borrow_mut().select_rehearsal(0);
+        let loaded_id = state
+            .borrow()
+            .rehearsal()
+            .map(|r| r.id.clone())
+            .ok_or("没有载入演练")?;
+        let el_id = "el5".to_string();
+        let (t0, duration, pristine, pristine_len) = {
+            let s = state.borrow();
+            let r = s.rehearsal().ok_or("没有演练")?;
+            (
+                r.element_reveal_time(&el_id).ok_or("el5 没有 Reveal")?,
+                r.duration,
+                r.events.clone(),
+                r.events.len(),
+            )
+        };
+        // 模拟真实鼠标：轨道宽 1000px，按下 → 右移 → 抬起
+        let track_w = 1000.0;
+        let x_at = |t: f64| (t / duration) * track_w;
+        let t_at = |x: f64| (x / track_w).clamp(0.0, 1.0) * duration;
+        let snap = |t: f64| (t.clamp(0.0, duration) / 0.01).round() * 0.01;
+
+        state.borrow_mut().track_pointer("down", x_at(t0), track_w);
+        let selected = state.borrow().selected_event();
+        c.ok(
+            selected.and_then(|i| state.borrow().events().get(i).map(|e| e.label()))
+                == Some(format!("出现 {el_id}")),
+            "按下刻度即选中该事件（命中判定在 Rust 里）",
+            format!("{selected:?}"),
+        );
+        // 拖动中：画面立刻按新时间求值
+        state.borrow_mut().track_pointer("move", x_at(t0 + 1.0), track_w);
+        let mid_state = state.borrow().state_at_time(t0 + 0.001);
+        c.ok(
+            !mid_state.is_visible(&el_id),
+            "拖动中 state_at 立刻反映新时间（画面不再提前出现）",
+            format!("visible={}", mid_state.is_visible(&el_id)),
+        );
+        // 抖动检查：拖动中不 seek，播放头不动
+        let pos_before = state.borrow().player_position();
+        let x_up = x_at(t0) + 40.0;
+        state.borrow_mut().track_pointer("move", x_up, track_w);
+        c.near(
+            state.borrow().player_position(),
+            pos_before,
+            1e-9,
+            "拖动中不 seek（音频不抖）",
+        );
+        state.borrow_mut().track_pointer("up", x_up, track_w);
+        let want_t = snap(t_at(x_up));
+
+        let moved_t = {
+            let s = state.borrow();
+            let r = s.rehearsal().cloned().ok_or("没有演练")?;
+            c.ok(
+                crate::timeline::is_sorted(&r.events),
+                "松手后事件序列仍然有序",
+                "-",
+            );
+            r.element_reveal_time(&el_id).unwrap_or(-1.0)
+        };
+        c.near(moved_t, want_t, 0.011, "松手后事件时间 = 拖动到的时间（0.01s 步进）");
+        c.ok(
+            (moved_t - t0).abs() > 0.5,
+            "确实移动了一段距离",
+            format!("{t0:.2}s → {moved_t:.2}s"),
+        );
+        // 松手才 seek：播放头应该落到新时间上
+        c.near(
+            state.borrow().player_position(),
+            moved_t,
+            0.02,
+            "松手后才 seek 到新时间",
+        );
+        c.ok(
+            state.borrow().history_depth().0 == 1,
+            "移动事件进入撤销栈",
+            format!("{:?}", state.borrow().history_depth()),
+        );
+        // 画面/时间轴一致：新时间点该出现，旧时间点不该出现
+        state.borrow_mut().seek(moved_t + 0.6);
+        c.ok(
+            state.borrow().state_at_time(moved_t + 0.6).is_visible(&el_id),
+            "按新时间回放：元素在拖后的时间出现",
+            "-",
+        );
+        c.ok(
+            !state.borrow().state_at_time(t0 + 0.6).is_visible(&el_id),
+            "旧时间点不再出现该元素（没有两套时间）",
+            "-",
+        );
+
+        // ---- 撤销 / 重做 ----
+        let events_after_move = state.borrow().events();
+        state.borrow_mut().undo();
+        let after_undo = state.borrow().events();
+        c.ok(
+            after_undo != events_after_move
+                && after_undo.iter().any(|e| {
+                    matches!(e, TimelineEvent::Reveal { element_id, t }
+                        if element_id == &el_id && (t - t0).abs() < 0.011)
+                }),
+            "撤销把时间轴恢复到编辑前的等价状态",
+            format!("{} 个事件", after_undo.len()),
+        );
+        c.ok(
+            state.borrow().history_depth() == (0, 1),
+            "撤销后可重做（栈对称）",
+            format!("{:?}", state.borrow().history_depth()),
+        );
+        state.borrow_mut().redo();
+        c.ok(
+            state.borrow().events() == events_after_move,
+            "重做把时间轴恢复到编辑后的状态",
+            format!("{} 个事件", state.borrow().events().len()),
+        );
+
+        // ---- 删除事件 ----
+        let before_len = state.borrow().events().len();
+        state.borrow_mut().track_pointer("down", x_at(moved_t), track_w);
+        c.ok(
+            state.borrow()
+                .selected_event()
+                .and_then(|i| state.borrow().events().get(i).map(|e| matches!(e, TimelineEvent::Reveal { element_id, .. } if element_id == &el_id)))
+                .unwrap_or(false),
+            "选中了要删的那个 Reveal",
+            format!("{:?}", state.borrow().selected_event()),
+        );
+        state.borrow_mut().key_action("\u{7f}", false, false); // Delete
+        let after_del = state.borrow().events();
+        c.ok(
+            after_del.len() == before_len - 1,
+            "Delete 删掉了一个事件",
+            format!("{} → {}", before_len, after_del.len()),
+        );
+        c.ok(
+            after_del.iter().all(
+                |e| !matches!(e, TimelineEvent::Reveal { element_id, .. } if element_id == &el_id)
+            ),
+            "被删的 Reveal 不在时间轴上了",
+            "-",
+        );
+        c.ok(
+            !state.borrow().state_at_time(moved_t + 0.6).is_visible(&el_id),
+            "删除 Reveal 后该元素在回放里不再出现",
+            "-",
+        );
+        c.ok(
+            state
+                .borrow()
+                .state_at_time(moved_t + 0.6)
+                .appearance(&el_id)
+                == 0.0,
+            "删除后 appearance 恒为 0",
+            "-",
+        );
+        c.ok(
+            state.borrow().state_at_time(moved_t + 0.6).is_visible("el6"),
+            "同一时刻别的元素不受影响（没有误删）",
+            "-",
+        );
+
+        // ---- 编辑 → 存盘 → 重载 ----
+        let expected = state.borrow().events();
+        let reloaded = state
+            .borrow()
+            .load_rehearsal_by_id(&loaded_id)
+            .ok_or("重载演练失败")?;
+        c.ok(
+            reloaded.events == expected,
+            "编辑后的事件序列与 rehearsal.json 完全一致",
+            format!("{} 条", reloaded.events.len()),
+        );
+        // 撤销删除 → 时间轴回到编辑前，磁盘也同步
+        state.borrow_mut().undo();
+        c.ok(
+            state.borrow().events().len() == before_len,
+            "撤销删除事件",
+            format!("{} 条", state.borrow().events().len()),
+        );
+        let reloaded2 = state
+            .borrow()
+            .load_rehearsal_by_id(&loaded_id)
+            .ok_or("重载演练失败")?;
+        c.ok(
+            reloaded2.events == state.borrow().events(),
+            "撤销之后磁盘上的时间轴也同步（撤销即存盘）",
+            format!("{} 条", reloaded2.events.len()),
+        );
+        // 编辑不改动时间轴长度（音频才是长度基准）
+        c.ok(
+            (reloaded2.duration - duration).abs() < 1e-9,
+            "编辑事件不改动演练总时长",
+            format!("{:.1}s", reloaded2.duration),
+        );
+        // 把剩下的编辑也撤销掉：时间轴（含磁盘）应回到演示演练的原始状态
+        while state.borrow().history_depth().0 > 0 {
+            state.borrow_mut().undo();
+        }
+        let restored = state
+            .borrow()
+            .load_rehearsal_by_id(&loaded_id)
+            .ok_or("重载演练失败")?;
+        c.ok(
+            restored.element_reveal_time(&el_id) == Some(t0)
+                && restored.events.len() == pristine_len
+                && restored.events == pristine,
+            "全部撤销后时间轴与磁盘都回到初始状态",
+            format!("el5 @ {:?} · {} 条", restored.element_reveal_time(&el_id), restored.events.len()),
+        );
+    }
+
+    println!("== 11. 元素动效配置（Create）+ 讲稿自动滚动 ==");
+    {
+        // ---- 动效配置 ----
+        state.borrow_mut().set_mode(Mode::Create);
+        let el_id = state
+            .borrow()
+            .project()
+            .pages
+            .first()
+            .and_then(|p| p.elements.first())
+            .map(|e| e.id.clone())
+            .ok_or("演示项目第一页没有元素")?;
+        // 走"选中元素 → Inspector 改动效"的真实入口
+        state.borrow_mut().select_element(&el_id);
+        {
+            let mut s = state.borrow_mut();
+            s.set_animation_kind("zoom_pop");
+            s.nudge_animation_duration(0.05);
+        }
+        let (kind, dur) = {
+            let s = state.borrow();
+            s.project()
+                .find_element(&el_id)
+                .map(|(_, e)| (e.animation.kind, e.animation.secs()))
+                .ok_or("找不到元素")?
+        };
+        c.ok(
+            kind == AnimationKind::ZoomPop,
+            "Inspector 能改元素动效类型",
+            format!("{kind:?}"),
+        );
+        c.ok(
+            (dur - 0.40).abs() < 1e-6,
+            "Inspector 能改动效时长（0.35 + 0.05）",
+            format!("{dur:.2}s"),
+        );
+        // UI 侧同步：检查器里的动效选项要指向当前元素
+        c.ok(
+            state.borrow().ui().get_anim_kind().as_str() == "zoom_pop"
+                && state.borrow().ui().get_has_element(),
+            "检查器显示的是该元素的动效",
+            state.borrow().ui().get_anim_kind().to_string(),
+        );
+        // 存盘 → 重载：动效配置要能持久化
+        state.borrow_mut().set_animation_kind("slide_up");
+        let slug = state.borrow().project().id.clone();
+        let reopened = store.open_project(&slug).map_err(|e| e.to_string())?;
+        let persisted = reopened
+            .project()
+            .find_element(&el_id)
+            .map(|(_, e)| e.animation.kind);
+        c.ok(
+            persisted == Some(AnimationKind::SlideUp),
+            "动效配置写回 project.json 并可重载",
+            format!("{persisted:?}"),
+        );
+
+        // ---- 讲稿自动滚动 ----
+        state.borrow_mut().set_mode(Mode::Review);
+        let rows = state.borrow().project().script.sections.len();
+        state.borrow_mut().set_script_font_level(2);
+        c.ok(
+            state.borrow().ui().get_script_font_level() == 2,
+            "讲稿字号档位可切换（大）",
+            format!("rows={rows}"),
+        );
+        // 找时间最晚的那个讲稿锚点：它对应的段落一定不靠前，滚动目标应当 > 0
+        let anchor = {
+            let s = state.borrow();
+            let r = s.rehearsal().cloned().ok_or("没有演练")?;
+            let mut anchors: Vec<(String, f64)> = r.script_anchors();
+            anchors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            anchors.last().cloned()
+        };
+        let anchor = anchor.ok_or("这次演练没有任何讲稿锚点")?;
+        let anchor_index = state
+            .borrow()
+            .project()
+            .script
+            .section_index(&anchor.0)
+            .unwrap_or(0);
+        state.borrow_mut().seek(anchor.1 + 0.1);
+        state.borrow_mut().set_script_autoscroll(true);
+        // 逐帧推进：滚动应当是"逼近"而不是瞬移
+        let start = state.borrow().scroll_state().0;
+        for _ in 0..120 {
+            state.borrow_mut().tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (cur, target, manual) = state.borrow().scroll_state();
+        if anchor_index > 0 {
+            c.ok(
+                target > 0.0,
+                "自动滚动：当前段落被顶到面板顶部（目标偏移 > 0）",
+                format!(
+                    "anchor={} @ {:.1}s target={tail:.1}px",
+                    anchor.0,
+                    anchor.1,
+                    tail = target
+                ),
+            );
+            c.ok(
+                start < cur && (cur - target).abs() < 1.0 && !manual,
+                "自动滚动：位置平滑收敛到目标（不是瞬移）",
+                format!("start={start:.1} cur={cur:.1} target={target:.1}"),
+            );
+        } else {
+            c.ok(
+                target == 0.0 && cur == 0.0,
+                "自动滚动：停在第一段时不滚动",
+                format!("cur={cur:.1}"),
+            );
+        }
+        // 滚回第一段 → 目标回到 0
+        state.borrow_mut().seek(0.05);
+        for _ in 0..120 {
+            state.borrow_mut().tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (cur0, target0, _) = state.borrow().scroll_state();
+        c.ok(
+            target0 == 0.0 && cur0 <= 1.0,
+            "自动滚动：回到第一段时滚回顶部",
+            format!("cur={cur0:.1} target={target0:.1}"),
+        );
+        // 关掉之后不再改动滚动位置（手动浏览优先）
+        state.borrow_mut().set_script_autoscroll(false);
+        state.borrow_mut().seek(anchor.1 + 0.2);
+        let pos_before = state.borrow().scroll_state().0;
+        for _ in 0..10 {
+            state.borrow_mut().tick();
+        }
+        c.near(
+            state.borrow().scroll_state().0,
+            pos_before,
+            1e-9,
+            "自动滚动关闭后不再滚动（Review 默认不抢滚动条）",
+        );
+
+        // ---- 提词器 ----
+        state.borrow_mut().set_mode(Mode::Present);
+        state.borrow_mut().toggle_teleprompter();
+        c.ok(
+            state.borrow().teleprompter_open() && state.borrow().ui().get_teleprompter_open(),
+            "演讲模式可展开提词器（大字 + 自动滚动）",
+            "-",
+        );
+        state.borrow_mut().toggle_teleprompter();
+        c.ok(
+            !state.borrow().teleprompter_open(),
+            "提词器可再次收起",
+            "-",
         );
     }
 

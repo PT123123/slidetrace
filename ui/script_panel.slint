@@ -1,7 +1,15 @@
-// 讲稿面板：Full / Prompt / Minimal 三档切换 + 点击段落跳转。
+// 讲稿面板：Full / Prompt / Minimal 三档 + 字号档位 + 自动滚动（提词器）。
 //
 // "点击某一段 → 若有 reveal_time 就 seek 到那一刻" 是本产品的核心交互之一
 // （SPEC §20），因此每一行都是可点击的，并在右侧显示该段的实际讲话时间。
+//
+// 自动滚动的几何量（行高 / 字号）由 Rust 算好传进来（`row-height` / `font-px`），
+// 面板只负责把滚动位置 `content-y` 暴露出去：
+// - Rust 通过写 `content-y` 把当前段落顶到面板顶部；
+// - 用户拖动滚动条时 Flickable 会改 `content-y`，通过双向绑定回传给 Rust，
+//   Rust 据此判断"用户接管了"，不再抢滚动条。
+// 之所以用 `<=>` 而不是单向绑定：单向绑定会在用户第一次拖动时被打断
+// （Slint 里赋值会使绑定失效），之后自动滚动就再也不生效了。
 
 import { Theme, ScriptRow, ChipButton, SectionLabel } from "theme.slint";
 import { ScrollView } from "std-widgets.slint";
@@ -13,10 +21,25 @@ export component ScriptPanel inherits Rectangle {
     in-out property <bool> open: true;
     // 演练模式：点击某一行 = 给这一行打时间锚点
     in property <bool> can-mark: false;
+    // 自动滚动开关（回放默认关，演练/演讲默认开）
+    in-out property <bool> autoscroll: false;
+    // 字号档位 0=小 1=中 2=大
+    in-out property <int> font-level: 1;
+    // 由 Rust 计算的行高与字号（唯一来源，避免两边各算一套导致滚动错位）
+    in property <length> row-height: 46px;
+    in property <length> font-px: 14px;
+    // 滚动位置：沿用 Flickable 的 content-y 约定（0 = 顶部，向下滚动为负）
+    in-out property <length> content-y: 0px;
+    // 可视区高度（供 Rust 计算"要把第 i 行顶上去该怎么滚"）。
+    // 刻意用面板高度减去标题栏，而不是去读条件实例化的 ScrollView：
+    // 面板收起（height = 34px）时它自然是 0，滚动目标也就自然归零。
+    out property <length> viewport-h: max(0px, self.height - 34px);
 
     callback row-click(int);
     callback set-level(int);
     callback toggle();
+    callback autoscroll-toggle();
+    callback font-level-set(int);
 
     background: Theme.panel;
     border-width: 1px;
@@ -62,6 +85,45 @@ export component ScriptPanel inherits Rectangle {
                 }
             }
 
+            // 提词器控制：自动滚动 + 字号
+            HorizontalLayout {
+                x: 330px;
+                y: 4px;
+                height: 26px;
+                spacing: 4px;
+                alignment: start;
+
+                ChipButton {
+                    label: root.autoscroll ? "自动滚动 ●" : "自动滚动 ○";
+                    active: root.autoscroll;
+                    clicked => { root.autoscroll-toggle(); }
+                }
+                Text {
+                    text: "字号";
+                    color: Theme.text-dim;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                ChipButton {
+                    label: "小";
+                    active: root.font-level == 0;
+                    pad: 8px;
+                    clicked => { root.font-level-set(0); }
+                }
+                ChipButton {
+                    label: "中";
+                    active: root.font-level == 1;
+                    pad: 8px;
+                    clicked => { root.font-level-set(1); }
+                }
+                ChipButton {
+                    label: "大";
+                    active: root.font-level == 2;
+                    pad: 8px;
+                    clicked => { root.font-level-set(2); }
+                }
+            }
+
             Text {
                 x: parent.width - self.preferred-width - 96px;
                 y: 0;
@@ -99,6 +161,8 @@ export component ScriptPanel inherits Rectangle {
         // ---------- 讲稿内容 ----------
         if root.open : sv := ScrollView {
             vertical-stretch: 1;
+            // 双向绑定：Rust 写它来滚动，用户拖动也会回传（见文件头说明）
+            content-y <=> root.content-y;
 
             rows-layout := VerticalLayout {
                 // 显式绑定到 ScrollView 的宽度（而不是 parent），避免与
@@ -118,7 +182,7 @@ export component ScriptPanel inherits Rectangle {
                 }
 
                 for row[idx] in root.rows : Rectangle {
-                    height: root.level == 0 ? 46px : 34px;
+                    height: root.row-height;
                     background: row.current ? Theme.panel-2 : transparent;
                     border-radius: 5px;
                     border-width: row.current ? 1px : 0px;
@@ -141,7 +205,7 @@ export component ScriptPanel inherits Rectangle {
                         height: parent.height - 8px;
                         text: row.text;
                         color: row.current ? Theme.text : Theme.text-dim;
-                        font-size: root.level == 0 ? 14px : 15px;
+                        font-size: root.font-px;
                         font-weight: row.current ? 600 : 400;
                         wrap: word-wrap;
                         vertical-alignment: center;
@@ -154,7 +218,7 @@ export component ScriptPanel inherits Rectangle {
                         height: parent.height - 8px;
                         text: row.time-label;
                         color: Theme.accent-2;
-                        font-size: 12px;
+                        font-size: max(11px, root.font-px - 3px);
                         horizontal-alignment: right;
                         vertical-alignment: center;
                     }

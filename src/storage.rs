@@ -537,4 +537,149 @@ mod tests {
         let again = store.open_or_create("随便").unwrap();
         assert_eq!(again.project().id, first.project().id);
     }
+
+    // ---------- 向后兼容：旧格式文件必须照常读出来 ----------
+
+    /// 回归：手工写一份"老版本"的 project.json（没有 animation / page_size /
+    /// style / serial / created_at 等等后加的字段），确认仍然能读，
+    /// 并落到与旧版本一致的默认语义。
+    #[test]
+    fn legacy_project_json_without_new_fields_still_loads() {
+        let (_tmp, store) = temp_store();
+        let dir = store.projects_dir().join("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{
+            "schema_version": 1,
+            "id": "legacy",
+            "name": "旧版本项目",
+            "pages": [
+                {
+                    "id": "p1",
+                    "name": "第 1 页",
+                    "elements": [
+                        { "id": "el1", "kind": { "type": "text", "text": "老文字" },
+                          "x": 10.0, "y": 20.0, "w": 300.0, "h": 60.0 },
+                        { "id": "el2", "kind": { "type": "image", "asset": "old.png" },
+                          "x": 0.0, "y": 0.0, "w": 100.0, "h": 50.0,
+                          "hidden_by_default": true }
+                    ]
+                }
+            ],
+            "script": { "sections": [ { "id": "s1", "full": "老讲稿" } ] }
+        }"#;
+        fs::write(dir.join("project.json"), legacy).unwrap();
+
+        let handle = store.open_project("legacy").expect("旧格式 project.json 必须能打开");
+        let p = handle.project();
+        assert_eq!(p.name, "旧版本项目");
+        assert_eq!(p.pages.len(), 1);
+        assert_eq!(p.pages[0].elements.len(), 2);
+        assert_eq!(p.pages[0].elements[0].text_content(), Some("老文字"));
+        // 缺省字段落回默认值
+        assert_eq!(p.page_size.w, crate::model::DEFAULT_PAGE_WIDTH);
+        assert_eq!(p.current_page, 0);
+        assert!(p.assets.is_empty() && p.rehearsals.is_empty());
+        // 新增的动效字段：默认「淡入 0.35s」，而不是"没有动效"或读不出来
+        assert_eq!(
+            p.pages[0].elements[0].animation,
+            crate::model::element::AnimationSpec::default()
+        );
+        assert_eq!(p.pages[0].elements[1].animation.kind, crate::model::element::AnimationKind::Fade);
+        assert!(p.pages[0].elements[1].hidden_by_default);
+        // 旧文件里没有 style，字体颜色等必须落到默认值而不是空
+        assert!(!p.pages[0].elements[0].style.color.is_empty());
+
+        // 读进来之后还能正常存回去（升级路径：旧文件 → 新格式）
+        handle.save().unwrap();
+        let again = store.open_project("legacy").unwrap();
+        assert_eq!(again.project(), handle.project());
+    }
+
+    /// 回归：旧版 rehearsal.json（AudioRef 缺 frames/source、事件是老的五种）。
+    #[test]
+    fn legacy_rehearsal_json_without_new_fields_still_loads() {
+        let (_tmp, store) = temp_store();
+        let handle = store.create_project("旧演练").unwrap();
+        let dir = handle.rehearsal_dir("r9");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("audio.wav"), b"RIFF____WAVEfake").unwrap();
+        let legacy = r##"{
+            "id": "r9",
+            "name": "老的演练",
+            "duration": 12.5,
+            "start_page_id": "p1",
+            "audio": { "file": "audio.wav", "sample_rate": 16000, "channels": 1 },
+            "events": [
+                { "kind": "page_change", "page_id": "p1", "t": 0.0 },
+                { "kind": "reveal", "element_id": "el1", "t": 3.25 },
+                { "kind": "marker", "label": "标记 1", "t": 6.0 }
+            ],
+            "strokes": [
+                { "id": "st1", "page_id": "p1", "color": "#e11d48", "width": 3.0,
+                  "points": [ { "x": 1.0, "y": 2.0, "t": 3.0 }, { "x": 5.0, "y": 6.0, "t": 3.5 } ] }
+            ]
+        }"##;
+        fs::write(dir.join("rehearsal.json"), legacy).unwrap();
+
+        let r = handle.load_rehearsal("r9").expect("旧格式 rehearsal.json 必须能读");
+        assert_eq!(r.events.len(), 3);
+        assert_eq!(r.element_reveal_time("el1"), Some(3.25));
+        assert_eq!(r.strokes.len(), 1);
+        assert_eq!(r.strokes[0].end_time, 3.5, "笔迹的 start/end 由点算出来");
+        let audio = r.audio.expect("audio 引用应保留");
+        assert_eq!(audio.sample_rate, 16_000);
+        // frames 缺省为 0：duration() 退化为 0，但不会 panic / 不会丢引用
+        assert_eq!(audio.frames, 0);
+        assert_eq!(audio.source, "mic");
+        assert!(crate::timeline::is_sorted(&r.events));
+    }
+
+    /// 编辑后写回：move_event / remove_event 的结果必须原样落盘并可再次读回。
+    #[test]
+    fn edited_events_roundtrip_through_disk() {
+        let (_tmp, store) = temp_store();
+        let mut handle = store.create_project("编辑往返").unwrap();
+        let mut r = Rehearsal::new("r1", "演练", "p1");
+        r.duration = 30.0;
+        r.push_event(TimelineEvent::Reveal {
+            element_id: "el1".into(),
+            t: 3.0,
+        });
+        r.push_event(TimelineEvent::Reveal {
+            element_id: "el2".into(),
+            t: 9.0,
+        });
+        r.push_event(TimelineEvent::Hide {
+            element_id: "el1".into(),
+            t: 12.0,
+        });
+        handle.save_rehearsal(&r).unwrap();
+
+        // 编辑：el1 的出现时间 3.0 → 20.0（会被排到 Hide 之后），再删掉 el2 的 Reveal
+        let mut edited = handle.load_rehearsal("r1").unwrap();
+        let idx = edited
+            .events
+            .iter()
+            .position(|e| matches!(e, TimelineEvent::Reveal { element_id, .. } if element_id == "el1"))
+            .unwrap();
+        let moved_to = edited.move_event(idx, 20.0);
+        assert_eq!(moved_to, edited.events.len() - 1);
+        let del = edited
+            .events
+            .iter()
+            .position(|e| matches!(e, TimelineEvent::Reveal { element_id, .. } if element_id == "el2"))
+            .unwrap();
+        edited.remove_event(del);
+        edited.duration = 30.0;
+        handle.save_rehearsal(&edited).unwrap();
+
+        let reloaded = handle.load_rehearsal("r1").unwrap();
+        assert_eq!(reloaded.events, edited.events, "编辑后的事件序列必须逐条一致");
+        assert!(crate::timeline::is_sorted(&reloaded.events));
+        assert_eq!(reloaded.element_reveal_time("el1"), Some(20.0));
+        assert_eq!(reloaded.element_reveal_time("el2"), None);
+        // project.json 的元信息同步刷新
+        let reopened = store.open_project(handle.project().id.as_str()).unwrap();
+        assert_eq!(reopened.meta()[0].event_count, 2);
+    }
 }
