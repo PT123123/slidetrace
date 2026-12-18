@@ -87,21 +87,17 @@ export struct PageRow {
     element-count: int,
 }
 
-export global Theme {
-    // 深色底 + 浅色画布：画布本身是"纸"，UI 是"桌面"
-    in-out property <color> bg: #12151c;
-    in-out property <color> panel: #1a1f28;
-    in-out property <color> panel-2: #232a35;
-    in-out property <color> line: #333c4a;
-    in-out property <color> text: #e7ecf3;
-    in-out property <color> text-dim: #96a1b3;
-    in-out property <color> accent: #4c8dff;
-    in-out property <color> accent-2: #22c55e;
-    in-out property <color> danger: #ef4444;
-    in-out property <color> warn: #f59e0b;
-    in-out property <color> stage: #f7f8fa;
-    in-out property <color> stroke-default: #e11d48;
+// One immutable section row in the cross-rehearsal review.
+export struct CompareRow {
+    section-id: string,
+    section-text: string,
+    left-summary: string,
+    right-summary: string,
 }
+
+// 主题色板集中定义在 theme_global.slint 的 `export global Theme`，
+// 由 main.slint 再次导出以便 Rust 端在运行时修改强调色。
+import { Theme } from "theme_global.slint";
 
 // 一个朴素的按钮：默认/选中/强调三种状态。
 export component ChipButton inherits Rectangle {

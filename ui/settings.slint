@@ -1,0 +1,238 @@
+// 独立「设置」对话框：顶栏齿轮按钮打开，集中管理应用级偏好并持久化到 settings.json。
+// 背景遮罩点击 / 右上角 ✕ 均可关闭。
+
+import { ChipButton, SectionLabel } from "theme.slint";
+import { Theme } from "theme_global.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export component SettingsDialog {
+    in-out property <bool> open: false;
+    in property <string> accent: "#4c8dff";
+    in property <int> page-w: 1280;
+    in property <int> page-h: 720;
+    in property <string> anim-kind: "fade";
+    in property <string> anim-duration: "0.35s";
+    in property <int> script-font: 1;
+    in property <string> audio-device: "";
+    in property <[string]> audio-devices: [];
+    in property <bool> autosave: true;
+    // 数据根目录（项目 / 录音 / 资源 / settings.json 的实际落盘位置），只读展示。
+    // 默认 `%APPDATA%\slidetrace`——刻意放在系统数据目录里，不污染用户可见目录；
+    // 这里只负责把它显示出来并给一个「打开文件夹」入口，不做迁移、不可改。
+    in property <string> data-dir: "";
+
+    callback close();
+    callback open-data-dir();
+    callback set-accent(string);
+    callback set-page-size(int, int);
+    callback set-anim(string);
+    callback set-anim-duration(float);
+    callback set-script-font(int);
+    callback set-audio(string);
+    callback set-autosave();
+    callback apply-current-page();
+
+    if root.open : Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        // 背景遮罩：点击关闭
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.close(); }
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                background: #00000099;
+            }
+        }
+
+        // 居中面板。
+        //
+        // 尺寸必须写死。Slint 1.18 下这两类写法都会静默退化成错误尺寸、整个对话框塌成一条
+        // （连遮罩一起不渲染，编译期零报错）：
+        //   1. `min(parent.width - 80px, 520px)` —— min/max/clamp 的形参是 float，塞 length 会坏；
+        //   2. `height: parent.height - 80px` —— 面板自身尺寸再参与居中定位时也会塌。
+        // 所以：面板固定 520×760，溢出交给内部 ScrollView，常驻信息（数据目录）走底部固定条。
+        // 改高度时记得同步 ScrollView 的常量高度（见下）。
+        Rectangle {
+            width: 520px;
+            height: 760px;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: 10px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+
+            // ---------- 标题栏 ----------
+            Rectangle {
+                height: 44px;
+                background: Theme.panel-2;
+                border-top-left-radius: 10px;
+                border-top-right-radius: 10px;
+                Text {
+                    text: "设置";
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    x: 14px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 30px; height: 30px;
+                    x: parent.width - 38px;
+                    y: 7px;
+                    TouchArea { clicked => { root.close(); } }
+                    Text {
+                        text: "✕";
+                        color: Theme.text;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width; height: parent.height;
+                    }
+                }
+            }
+
+            // ---------- 内容 ----------
+            // 676px = 面板 760 - 标题栏 44 - 底部数据目录条 40（改面板高度时同步这里）
+            ScrollView {
+                y: 44px;
+                width: parent.width;
+                height: 676px;
+                content-width: parent.width;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    // ---- 外观 ----
+                    SectionLabel { text: "外观  APPEARANCE"; }
+                    Text { height: 16px; text: "主题强调色"; color: Theme.text-dim; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 28px; height: 28px; border-radius: 14px; background: #4c8dff;
+                            border-width: root.accent == "#4c8dff" ? 2px : 0px; border-color: #ffffff;
+                            TouchArea { clicked => { root.set-accent("#4c8dff"); } }
+                        }
+                        Rectangle {
+                            width: 28px; height: 28px; border-radius: 14px; background: #22c55e;
+                            border-width: root.accent == "#22c55e" ? 2px : 0px; border-color: #ffffff;
+                            TouchArea { clicked => { root.set-accent("#22c55e"); } }
+                        }
+                        Rectangle {
+                            width: 28px; height: 28px; border-radius: 14px; background: #ef4444;
+                            border-width: root.accent == "#ef4444" ? 2px : 0px; border-color: #ffffff;
+                            TouchArea { clicked => { root.set-accent("#ef4444"); } }
+                        }
+                        Rectangle {
+                            width: 28px; height: 28px; border-radius: 14px; background: #f59e0b;
+                            border-width: root.accent == "#f59e0b" ? 2px : 0px; border-color: #ffffff;
+                            TouchArea { clicked => { root.set-accent("#f59e0b"); } }
+                        }
+                        Rectangle {
+                            width: 28px; height: 28px; border-radius: 14px; background: #a855f7;
+                            border-width: root.accent == "#a855f7" ? 2px : 0px; border-color: #ffffff;
+                            TouchArea { clicked => { root.set-accent("#a855f7"); } }
+                        }
+                    }
+
+                    // ---- 页面 / 画布 ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    SectionLabel { text: "页面 / 画布  PAGE"; }
+                    Text { height: 16px; text: "默认页面尺寸（新建项目时生效）"; color: Theme.text-dim; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        ChipButton { label: "1280×720"; active: root.page-w == 1280 && root.page-h == 720; clicked => { root.set-page-size(1280, 720); } }
+                        ChipButton { label: "1920×1080"; active: root.page-w == 1920 && root.page-h == 1080; clicked => { root.set-page-size(1920, 1080); } }
+                        ChipButton { label: "1024×768"; active: root.page-w == 1024 && root.page-h == 768; clicked => { root.set-page-size(1024, 768); } }
+                        ChipButton { label: "1440×1080"; active: root.page-w == 1440 && root.page-h == 1080; clicked => { root.set-page-size(1440, 1080); } }
+                    }
+                    Text { height: 16px; text: "当前：" + root.page-w + " × " + root.page-h; color: Theme.text; font-size: 11px; }
+                    ChipButton { label: "应用到当前项目"; clicked => { root.apply-current-page(); } }
+
+                    // ---- 动效 ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    SectionLabel { text: "默认动效  ANIMATION"; }
+                    Text { height: 16px; text: "新元素的出现 / 消失过渡"; color: Theme.text-dim; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 3px;
+                        ChipButton { label: "硬切"; pad: 7px; active: root.anim-kind == "none"; clicked => { root.set-anim("none"); } }
+                        ChipButton { label: "淡入"; pad: 7px; active: root.anim-kind == "fade"; clicked => { root.set-anim("fade"); } }
+                        ChipButton { label: "上移"; pad: 7px; active: root.anim-kind == "slide_up"; clicked => { root.set-anim("slide_up"); } }
+                        ChipButton { label: "放大"; pad: 7px; active: root.anim-kind == "zoom_pop"; clicked => { root.set-anim("zoom_pop"); } }
+                    }
+                    HorizontalLayout {
+                        height: 26px; spacing: 4px;
+                        ChipButton { label: "− 0.05s"; pad: 8px; clicked => { root.set-anim-duration(-0.05); } }
+                        Text { width: 62px; text: root.anim-duration; color: Theme.text; font-size: 12px; vertical-alignment: center; horizontal-alignment: center; }
+                        ChipButton { label: "+ 0.05s"; pad: 8px; clicked => { root.set-anim-duration(0.05); } }
+                    }
+
+                    // ---- 讲稿 ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    SectionLabel { text: "讲稿  SCRIPT"; }
+                    Text { height: 16px; text: "默认字号档位"; color: Theme.text-dim; font-size: 11px; }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        ChipButton { label: "小"; active: root.script-font == 0; clicked => { root.set-script-font(0); } }
+                        ChipButton { label: "中"; active: root.script-font == 1; clicked => { root.set-script-font(1); } }
+                        ChipButton { label: "大"; active: root.script-font == 2; clicked => { root.set-script-font(2); } }
+                    }
+
+                    // ---- 录音 ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    SectionLabel { text: "录音  AUDIO"; }
+                    Text { height: 16px; text: "录音输入设备"; color: Theme.text-dim; font-size: 11px; }
+                    VerticalLayout {
+                        spacing: 4px;
+                        for dev in root.audio-devices : ChipButton {
+                            label: dev == "" ? "默认设备" : dev;
+                            active: root.audio-device == dev;
+                            clicked => { root.set-audio(dev); }
+                        }
+                    }
+
+                    // ---- 保存 ----
+                    Rectangle { height: 1px; background: Theme.line; }
+                    SectionLabel { text: "保存  SAVE"; }
+                    ChipButton { label: root.autosave ? "自动保存 ●" : "自动保存 ○"; active: root.autosave; clicked => { root.set-autosave(); } }
+                    Text { height: 28px; text: "开启后改动自动落盘；关闭则只在「Ctrl+S」时保存（一次演练的录制结果始终落盘）"; color: Theme.text-dim; font-size: 10px; wrap: word-wrap; }
+                }
+            }
+
+            // ---------- 数据目录（常驻底栏，不随内容滚动） ----------
+            // 刻意放在固定底栏而不是滚动内容里：入口必须始终可见，否则内容一长
+            // 就变成「不知道数据存在哪、也够不着」。路径过长时中间省略。
+            Rectangle {
+                y: parent.height - 40px;
+                width: parent.width;
+                height: 40px;
+                background: Theme.panel-2;
+                border-bottom-left-radius: 10px;
+                border-bottom-right-radius: 10px;
+
+                Text {
+                    x: 14px;
+                    width: parent.width - 122px;
+                    height: parent.height;
+                    text: root.data-dir;
+                    color: Theme.text-dim;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                ChipButton {
+                    x: parent.width - 108px;
+                    y: 6px;
+                    label: "打开文件夹";
+                    pad: 8px;
+                    clicked => { root.open-data-dir(); }
+                }
+            }
+        }
+    }
+}

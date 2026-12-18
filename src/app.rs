@@ -10,16 +10,19 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{Model, ModelRc, SharedString, VecModel};
+use slint::{CloseRequestResponse, Model, ModelRc, PhysicalPosition, PhysicalSize, SharedString, VecModel};
 
 use crate::audio::play::AudioPlayer;
-use crate::audio::record::MicRecorder;
+use crate::audio::record::{list_input_devices, MicRecorder};
 use crate::audio::Recorder;
+use crate::camera::CameraRecorder;
 use crate::edit::{EditRecord, History};
 use crate::model::{
-    element::{parse_hex_color, AnimationKind},
-    Element, ElementKind, Project, Rehearsal, Stroke, TextAlign,
+    compare_script_sections,
+    element::{parse_hex_color, AnimationKind, AnimationSpec},
+    Element, ElementKind, Project, Rehearsal, Size, Stroke, TextAlign,
 };
+use crate::settings::Settings;
 use crate::model::script::ScriptLevel;
 use crate::storage::{ProjectHandle, Store};
 use crate::timeline::{
@@ -188,12 +191,17 @@ pub struct ShotSetup {
     pub teleprompter: bool,
     /// 选中某个元素（显示它的动效配置）。
     pub select: Option<String>,
+    /// 截图前打开设置对话框（用于核对设置面板布局与强调色主题）。
+    pub settings: bool,
 }
 
 pub struct AppState {
     ui: AppWindow,
     store: Store,
     handle: ProjectHandle,
+
+    /// 应用级设置（跨项目生效），启动时从 <root>/settings.json 载入。
+    settings: Settings,
 
     mode: Mode,
     drag: Drag,
@@ -206,7 +214,12 @@ pub struct AppState {
     /// 当前载入的演练（回放用；录制结束后也会填上）
     rehearsal: Option<Rehearsal>,
     rehearsal_index: usize,
+    comparison_visible: bool,
+    comparison_indices: [usize; 2],
     recorder: Option<Box<dyn Recorder>>,
+    camera_recorder: Option<CameraRecorder>,
+    active_rehearsal_id: Option<String>,
+    active_rehearsal_name: Option<String>,
     record_start: Instant,
     recording: bool,
     marked_sections: Vec<(String, f64)>,
@@ -236,9 +249,12 @@ pub struct AppState {
     script_model: Rc<VecModel<ScriptRow>>,
     pages_model: Rc<VecModel<PageRow>>,
     projects_model: Rc<VecModel<SharedString>>,
+    comparison_model: Rc<VecModel<CompareRow>>,
 
     // ---- 缓存 ----
     images: HashMap<String, slint::Image>,
+    camera_frames: Vec<(f64, PathBuf)>,
+    camera_frame_path: Option<PathBuf>,
     /// 上次推送给 UI 的渲染签名，用来避免每帧重建模型
     elem_sig: u64,
     stroke_sig: usize,
@@ -250,10 +266,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(ui: AppWindow, store: Store, handle: ProjectHandle) -> Self {
+        // 设置跨项目生效，启动时从 <root>/settings.json 载入（缺失/损坏则回退默认）。
+        let settings = Settings::load(&store.root().to_path_buf());
         let mut state = Self {
             ui,
             store,
             handle,
+            settings,
             mode: Mode::Create,
             drag: Drag::None,
             press: None,
@@ -263,7 +282,12 @@ impl AppState {
             live: Live::fresh(0, "", None),
             rehearsal: None,
             rehearsal_index: 0,
+            comparison_visible: false,
+            comparison_indices: [0, 0],
             recorder: None,
+            camera_recorder: None,
+            active_rehearsal_id: None,
+            active_rehearsal_name: None,
             record_start: Instant::now(),
             recording: false,
             marked_sections: Vec::new(),
@@ -283,7 +307,10 @@ impl AppState {
             script_model: Rc::new(VecModel::default()),
             pages_model: Rc::new(VecModel::default()),
             projects_model: Rc::new(VecModel::default()),
+            comparison_model: Rc::new(VecModel::default()),
             images: HashMap::new(),
+            camera_frames: Vec::new(),
+            camera_frame_path: None,
             elem_sig: u64::MAX,
             stroke_sig: usize::MAX,
             pages_sig: (-1, -1),
@@ -291,6 +318,15 @@ impl AppState {
             status: String::new(),
             last_position_label: String::new(),
         };
+
+        // 应用设置：强调色、窗口几何（最大化 / 尺寸 / 位置）、讲稿默认字号档位。
+        // 这些都不依赖项目数据，构造结束后立即生效。
+        let accent = state.settings.accent.clone();
+        state.apply_accent(&accent);
+        state.apply_window_geometry();
+        state.refresh_data_dir();
+        state.ui.set_camera_enabled(state.settings.camera_enabled);
+        state.script_font_level = state.settings.script_font_level.clamp(0, 2);
 
         // 载入最近一次演练，让「回放」一打开就有东西可拖
         if let Some(r) = state.handle.load_latest_rehearsal() {
@@ -420,6 +456,8 @@ impl AppState {
         self.refresh_page_highlight(&st);
         self.refresh_ticks();
         self.refresh_inspector();
+        let playback_time = if self.recording { self.rec_time() } else { self.player.position() };
+        self.refresh_camera_frame(playback_time);
     }
 
     /// 让左侧页面栏的高亮跟随「当前真正显示的那一页」。
@@ -1075,7 +1113,7 @@ impl AppState {
             el.set_animation_kind(k);
         }
         self.handle.project.touch();
-        let _ = self.handle.save();
+        self.save_project();
         // 缓存的元素签名要失效，否则模型不会重建
         self.elem_sig = u64::MAX;
         self.set_status(format!("元素 {id} 的出现动效：{}", k.label()));
@@ -1094,7 +1132,7 @@ impl AppState {
             now = el.animation.secs();
         }
         self.handle.project.touch();
-        let _ = self.handle.save();
+        self.save_project();
         self.elem_sig = u64::MAX;
         self.set_status(format!("元素 {id} 的动效时长：{now:.2}s"));
         self.refresh(true);
@@ -1216,6 +1254,10 @@ impl AppState {
     // ==================== 模式切换 ====================
 
     pub fn set_mode(&mut self, mode: Mode) {
+        if mode != Mode::Review && self.comparison_visible {
+            self.comparison_visible = false;
+            self.ui.set_comparison_visible(false);
+        }
         if self.recording && mode != Mode::Rehearse {
             self.stop_recording();
         }
@@ -1303,12 +1345,17 @@ impl AppState {
     // ==================== 录制 ====================
 
     fn rec_time(&self) -> f64 {
-        match &self.recorder {
+        let mic_time = match &self.recorder {
             // 时间戳 = 已经采集到的帧数 / 采样率，与写进 WAV 的内容严格对齐，
             // 不会因为驱动缓冲区而系统性漂移。
             Some(r) => r.elapsed().as_secs_f64(),
             None => self.record_start.elapsed().as_secs_f64(),
-        }
+        };
+        self.camera_recorder
+            .as_ref()
+            .map(|camera| camera.elapsed().as_secs_f64())
+            .map(|camera_time| mic_time.max(camera_time))
+            .unwrap_or(mic_time)
     }
 
     pub fn toggle_recording(&mut self) {
@@ -1332,10 +1379,19 @@ impl AppState {
             self.marked_sections.push((sid.clone(), 0.0));
         }
         self.rehearsal = None;
-        self.record_start = Instant::now();
         self.recording = true;
+        let rehearsal_id = self.handle.project_mut().next_id("r");
+        self.active_rehearsal_id = Some(rehearsal_id.clone());
+        let rehearsal_name = format!("演练 {}", self.handle.project().rehearsals.len() + 1);
+        self.active_rehearsal_name = Some(rehearsal_name.clone());
 
-        match MicRecorder::start() {
+        match MicRecorder::start(
+            if self.settings.audio_input_device.is_empty() {
+                None
+            } else {
+                Some(self.settings.audio_input_device.as_str())
+            },
+        ) {
             Ok(rec) => {
                 let kind = rec.name().to_string();
                 let dev = rec.device_name().to_string();
@@ -1350,6 +1406,33 @@ impl AppState {
                 self.recorder = None;
                 self.set_status(format!("录音不可用：{e} → 继续无声演练（时间轴照常工作）"));
             }
+        }
+        // The shared monotonic origin is set after the audio device has opened; camera frame
+        // timestamps add their startup offset from this point to align with Recorder::elapsed().
+        self.record_start = Instant::now();
+        if self.settings.camera_enabled {
+            let dir = self.handle.rehearsal_dir(&rehearsal_id);
+            match CameraRecorder::start(&dir, self.record_start) {
+                Ok(camera) => {
+                    let info = camera.device().clone();
+                    let mut draft = Rehearsal::new(rehearsal_id.clone(), rehearsal_name.clone(), page_id.clone());
+                    draft.video = Some(camera.progress_ref());
+                    if let Err(e) = self.handle.save_rehearsal(&draft) {
+                        self.set_status(format!("摄像头已采集，但恢复点保存失败：{e}"));
+                    }
+                    let _ = self.handle.save();
+                    self.camera_recorder = Some(camera);
+                    self.ui.set_camera_status(SharedString::from(format!(
+                        "录制中：{} · {}×{} · {:.0} fps", info.name, info.width, info.height, info.fps
+                    )));
+                }
+                Err(e) => {
+                    self.camera_recorder = None;
+                    self.ui.set_camera_status(SharedString::from(format!("摄像头不可用：{e}；音频与画布继续录制")));
+                }
+            }
+        } else {
+            self.ui.set_camera_status(SharedString::from("本次未启用摄像头轨"));
         }
         self.ui.set_recording(true);
         self.ui.set_playing(false);
@@ -1372,8 +1455,9 @@ impl AppState {
             .get(self.live.start_page)
             .map(|p| p.id.clone())
             .unwrap_or_default();
-        let rid = self.handle.project_mut().next_id("r");
-        let rname = format!("演练 {}", self.handle.project().rehearsals.len() + 1);
+        let rid = self.active_rehearsal_id.take().unwrap_or_else(|| self.handle.project_mut().next_id("r"));
+        let rname = self.active_rehearsal_name.take()
+            .unwrap_or_else(|| format!("演练 {}", self.handle.project().rehearsals.len() + 1));
 
         let mut rehearsal = Rehearsal::new(rid, rname, start_page_id);
         rehearsal.duration = elapsed;
@@ -1398,6 +1482,17 @@ impl AppState {
             }
             if let Some(e) = stream_error {
                 audio_error = Some(e);
+            }
+        }
+        if let Some(camera) = self.camera_recorder.take() {
+            match camera.finish() {
+                Ok(video) => {
+                    rehearsal.duration = rehearsal.duration.max(video.duration);
+                    let note = format!("摄像头已保存：{} 帧 · 丢帧 {} · {:?}", video.frame_count, video.dropped_frames, video.status);
+                    self.ui.set_camera_status(SharedString::from(note));
+                    rehearsal.video = Some(video);
+                }
+                Err(e) => self.ui.set_camera_status(SharedString::from(format!("摄像头文件未完整关闭：{e}"))),
             }
         }
         // 时间轴长度至少覆盖最后一个事件 / 笔迹点，
@@ -1446,6 +1541,8 @@ impl AppState {
         if let Some(e) = audio_error {
             self.set_status(format!("音频保存失败：{e}（演练数据仍然保存）"));
         }
+        // 一次演练是"录出来的数据"，属于不可重来的成果：即使关掉自动保存也照常落盘，
+        // 自动保存开关只用来决定制作模式里那些细碎改动（拖动 / 改字 / 增删页）存不存。
         let _ = self.handle.save();
         self.rehearsal_index = self.handle.meta().len().saturating_sub(1);
 
@@ -1463,9 +1560,34 @@ impl AppState {
         self.refresh(true);
     }
 
-    fn load_rehearsal_into_player(&mut self, r: Rehearsal) {
+    fn load_rehearsal_into_player(&mut self, mut r: Rehearsal) {
+        if r.video.is_some() {
+            let manifest = self.handle.rehearsal_dir(&r.id).join(crate::camera::CAMERA_FILE_NAME);
+            if let Ok(contents) = std::fs::read_to_string(manifest) {
+                if let Ok(on_disk) = serde_json::from_str(&contents) {
+                    r.video = Some(on_disk);
+                }
+            }
+        }
         let audio = r.audio.clone();
-        let duration = r.duration;
+        let duration = r.duration.max(r.video.as_ref().map(|video| video.duration).unwrap_or(0.0));
+        let camera_status = r.video.as_ref().map(|video| match video.status {
+            crate::model::CameraFileStatus::Complete => format!("摄像头轨完整：{} 帧", video.frame_count),
+            crate::model::CameraFileStatus::Capturing => "摄像头清单仍为录制中，演练可能异常退出".to_string(),
+            crate::model::CameraFileStatus::Stopped => format!("摄像头轨已停止：{} 帧 · 丢帧 {}", video.frame_count, video.dropped_frames),
+            crate::model::CameraFileStatus::Partial => format!("摄像头轨部分保存：{} 帧 · 丢帧 {}{}", video.frame_count, video.dropped_frames, video.error.as_ref().map(|e| format!(" · {e}")).unwrap_or_default()),
+            crate::model::CameraFileStatus::Interrupted => format!("摄像头轨异常退出：{} 帧", video.frame_count),
+        }).unwrap_or_else(|| "本次演练未采集摄像头".into());
+        self.ui.set_camera_status(SharedString::from(camera_status));
+        self.camera_frames = if r.video.is_some() {
+            read_camera_index(&self.handle.rehearsal_dir(&r.id))
+        } else {
+            Vec::new()
+        };
+        if r.video.is_some() && self.camera_frames.is_empty() {
+            self.ui.set_camera_status(SharedString::from("摄像头轨清单存在，但没有可读取的帧索引"));
+        }
+        self.camera_frame_path = None;
         self.ui.set_rehearsal_count(self.handle.meta().len() as i32);
         let title = format!("{} · {}", r.name, r.created_at_display());
         self.ui.set_rehearsal_name(SharedString::from(title.as_str()));
@@ -1505,6 +1627,23 @@ impl AppState {
         self.stroke_sig = usize::MAX;
         self.script_sig = (-1, -1, -1);
         self.refresh_ticks();
+        self.refresh_camera_frame(0.0);
+    }
+
+    fn refresh_camera_frame(&mut self, t: f64) {
+        let selected = self.camera_frames.iter().take_while(|(frame_t, _)| *frame_t <= t + 0.0005).last();
+        let Some((_, path)) = selected else {
+            self.ui.set_has_camera_frame(false);
+            return;
+        };
+        if self.camera_frame_path.as_ref() == Some(path) {
+            return;
+        }
+        let key = path.to_string_lossy().into_owned();
+        let image = self.images.entry(key).or_insert_with(|| load_image(path).unwrap_or_default()).clone();
+        self.ui.set_camera_frame(image);
+        self.ui.set_has_camera_frame(true);
+        self.camera_frame_path = Some(path.clone());
     }
 
     fn rebuild_waveform(&mut self, path: &Path) {
@@ -1789,7 +1928,7 @@ impl AppState {
             Drag::Move { .. } | Drag::Resize { .. } => {
                 // 排版改动落盘
                 self.handle.project.touch();
-                let _ = self.handle.save();
+                self.save_project();
                 self.refresh(true);
                 return;
             }
@@ -1942,7 +2081,7 @@ impl AppState {
             }
         }
         self.handle.project.touch();
-        let _ = self.handle.save();
+        self.save_project();
         self.end_edit();
         self.set_status("文字已更新".into());
         self.refresh(true);
@@ -1961,6 +2100,7 @@ impl AppState {
         let bx = x.clamp(0.0, (pw - w).max(0.0));
         let mut el = Element::text(&id, bx, y.clamp(0.0, 5000.0), w, 60.0, "新文字");
         el.style.font_size = 32.0;
+        el.animation = self.default_anim_spec();
         el.hidden_by_default = true;
         el.z = self
             .handle
@@ -1973,7 +2113,7 @@ impl AppState {
         }
         self.ui.set_tool(CanvasTool::Select);
         self.handle.project.touch();
-        let _ = self.handle.save();
+        self.save_project();
         self.selected = Some(id.clone());
         self.push_static_models();
         self.begin_edit(&id);
@@ -2015,6 +2155,7 @@ impl AppState {
             name,
         );
         el.hidden_by_default = true;
+        el.animation = self.default_anim_spec();
         el.z = self
             .handle
             .project()
@@ -2026,7 +2167,7 @@ impl AppState {
         }
         self.selected = Some(id);
         self.handle.project.touch();
-        let _ = self.handle.save();
+        self.save_project();
         self.ui.set_tool(CanvasTool::Select);
         self.set_status(format!("已插入图片 {name}"));
         self.push_static_models();
@@ -2034,6 +2175,13 @@ impl AppState {
     }
 
     pub fn import_image_dialog(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.set_status("Android 版本暂不支持系统文件选择；请从电脑端导入图片".into());
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
         let picked = rfd::FileDialog::new()
             .set_title("选择要插入的图片")
             .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif"])
@@ -2048,6 +2196,7 @@ impl AppState {
                 self.insert_asset(&asset.name.clone(), x, y);
             }
             Err(e) => self.set_status(format!("导入图片失败：{e}")),
+        }
         }
     }
 
@@ -2081,7 +2230,7 @@ impl AppState {
         }
         self.selected = None;
         self.handle.project.touch();
-        let _ = self.handle.save();
+        self.save_project();
         self.push_static_models();
         self.set_status(format!("已删除 {id}"));
         self.refresh(true);
@@ -2109,7 +2258,7 @@ impl AppState {
                 let n = self.handle.project().pages.len();
                 self.handle.project.current_page = n - 1;
                 self.handle.project.touch();
-                let _ = self.handle.save();
+                self.save_project();
                 self.push_static_models();
                 self.set_status(format!("已添加页面 {id}"));
                 self.refresh(true);
@@ -2120,7 +2269,7 @@ impl AppState {
                     let n = self.handle.project().pages.len();
                     self.handle.project.current_page = n - 1;
                     self.handle.project.touch();
-                    let _ = self.handle.save();
+                    self.save_project();
                     self.push_static_models();
                     self.refresh(true);
                     self.set_status("已删除页面".into());
@@ -2153,7 +2302,7 @@ impl AppState {
             .get(index as usize)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-        let _ = self.handle.save();
+        self.save_project();
         self.push_static_models();
         self.set_status(format!("当前页面：{name}"));
         self.refresh(true);
@@ -2295,6 +2444,10 @@ impl AppState {
     // ==================== 项目 ====================
 
     fn reset_for_new_project(&mut self) {
+        self.comparison_visible = false;
+        self.ui.set_comparison_visible(false);
+        self.comparison_indices = [0, 0];
+        self.comparison_model.set_vec(Vec::new());
         self.rehearsal = None;
         self.rehearsal_index = 0;
         self.images.clear();
@@ -2313,6 +2466,13 @@ impl AppState {
         match self.store.create_project(&name) {
             Ok(h) => {
                 self.handle = h;
+                // 新建项目套用设置里的默认页面尺寸
+                {
+                    let (w, h) = self.settings.clamped_page();
+                    let p = self.handle.project_mut();
+                    p.page_size = Size::new(w, h);
+                    p.touch();
+                }
                 self.reset_for_new_project();
                 self.push_static_models();
                 self.set_mode(Mode::Create);
@@ -2323,6 +2483,13 @@ impl AppState {
     }
 
     pub fn open_project_dialog(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.set_status("Android 版本暂不支持系统文件选择；请从电脑端打开项目".into());
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
         let root = self.store.projects_dir();
         let picked = rfd::FileDialog::new()
             .set_title("选择项目里的 project.json")
@@ -2339,6 +2506,7 @@ impl AppState {
         match slug {
             Some(s) => self.open_project(&s),
             None => self.set_status("无法识别项目目录".into()),
+        }
         }
     }
 
@@ -2387,7 +2555,7 @@ impl AppState {
                     self.ui.set_inspector_open(v);
                 }
                 "s" => {
-                    let _ = self.handle.save();
+                    self.save_project_force();
                     self.set_status("已保存到 project.json".into());
                 }
                 // 撤销 / 重做（Ctrl+Shift+Z 与 Ctrl+Y 都是重做）
@@ -2536,6 +2704,110 @@ impl AppState {
         self.ui.set_script_rows(ModelRc::from(self.script_model.clone()));
         self.ui.set_pages(ModelRc::from(self.pages_model.clone()));
         self.ui.set_project_names(ModelRc::from(self.projects_model.clone()));
+        self.ui.set_comparison_rows(ModelRc::from(self.comparison_model.clone()));
+    }
+
+    pub fn toggle_comparison(&mut self) {
+        self.comparison_visible = !self.comparison_visible;
+        if self.comparison_visible {
+            let count = self.handle.meta().len();
+            if count >= 2 {
+                self.comparison_indices = [count - 2, count - 1];
+            }
+            self.refresh_comparison();
+        }
+        self.ui.set_comparison_visible(self.comparison_visible);
+    }
+
+    pub fn toggle_camera_setting(&mut self) {
+        self.settings.camera_enabled = !self.settings.camera_enabled;
+        self.ui.set_camera_enabled(self.settings.camera_enabled);
+        self.settings.save(&self.store.root().to_path_buf());
+        self.set_status(if self.settings.camera_enabled {
+            let track = crate::camera::CameraTrack;
+            let availability = if track.probe().is_some() { "已检测到设备" } else { "当前未检测到设备" };
+            self.ui.set_camera_status(SharedString::from(format!(
+                "摄像头轨开启：{availability}；开始录制时会再次检查权限"
+            )));
+            "摄像头轨已开启；下一场演练将尝试采集".into()
+        } else {
+            "摄像头轨已关闭；音频与画布演练不受影响".into()
+        });
+    }
+
+    pub fn select_comparison_run(&mut self, slot: i32, delta: i32) {
+        if self.handle.meta().len() < 2 || !(0..=1).contains(&slot) {
+            return;
+        }
+        let slot = slot as usize;
+        let count = self.handle.meta().len();
+        let mut next = (self.comparison_indices[slot] as i32 + delta).clamp(0, count as i32 - 1) as usize;
+        if next == self.comparison_indices[1 - slot] {
+            let other = self.comparison_indices[1 - slot];
+            let candidates = if delta < 0 {
+                (0..next).rev().chain(next + 1..count).collect::<Vec<_>>()
+            } else {
+                (next + 1..count).chain((0..next).rev()).collect::<Vec<_>>()
+            };
+            next = candidates.into_iter().find(|candidate| *candidate != other)
+                .unwrap_or(self.comparison_indices[slot]);
+        }
+        self.comparison_indices[slot] = next;
+        self.refresh_comparison();
+    }
+
+    fn refresh_comparison(&mut self) {
+        let meta = self.handle.meta();
+        if meta.len() < 2 {
+            self.comparison_model.set_vec(Vec::new());
+            self.ui.set_comparison_left_name(SharedString::from("至少需要两场演练"));
+            self.ui.set_comparison_right_name(SharedString::default());
+            return;
+        }
+        let count = meta.len();
+        let left_index = self.comparison_indices[0].min(count - 1);
+        let right_index = self.comparison_indices[1].min(count - 1);
+        let left_meta = &meta[left_index];
+        let right_meta = &meta[right_index];
+        let left = self.handle.load_rehearsal(&left_meta.id).ok();
+        let right = self.handle.load_rehearsal(&right_meta.id).ok();
+        self.ui.set_comparison_left_name(SharedString::from(left_meta.name.as_str()));
+        self.ui.set_comparison_right_name(SharedString::from(right_meta.name.as_str()));
+        self.ui.set_comparison_left_total(SharedString::from(format!("{:.1}s", left_meta.duration)));
+        self.ui.set_comparison_right_total(SharedString::from(format!("{:.1}s", right_meta.duration)));
+        let readable = [left.is_some(), right.is_some()];
+        let runs: Vec<Rehearsal> = [left, right].into_iter().enumerate().map(|(slot, run)| {
+            run.unwrap_or_else(|| {
+                let selected = if slot == 0 { left_meta } else { right_meta };
+                let mut placeholder = Rehearsal::new(selected.id.clone(), selected.name.clone(), "missing-page");
+                placeholder.duration = selected.duration;
+                placeholder
+            })
+        }).collect();
+        let comparisons = compare_script_sections(&self.handle.project().script.sections, &runs);
+        let rows: Vec<CompareRow> = comparisons.into_iter().map(|section| {
+            let summary = |idx: usize| if !readable[idx] {
+                "演练文件不可读".to_string()
+            } else { section.runs.get(idx).map(|run| {
+                if !run.marked {
+                    return "未标记".to_string();
+                }
+                let mut lines = vec![format!("段落 {:.1}s · 起点 {:.1}s", run.duration.unwrap_or(0.0), run.start.unwrap_or(0.0))];
+                if run.reveal_hide.is_empty() {
+                    lines.push("Reveal / Hide：无".into());
+                } else {
+                    lines.push(run.reveal_hide.iter().map(|(event, t)| format!("{event} {:.1}s", t)).collect::<Vec<_>>().join(" · "));
+                }
+                lines.join("\n")
+            }).unwrap_or_else(|| "演练文件不可读".into()) };
+            CompareRow {
+                section_id: SharedString::from(section.section_id),
+                section_text: SharedString::from(section.section_text),
+                left_summary: SharedString::from(summary(0)),
+                right_summary: SharedString::from(summary(1)),
+            }
+        }).collect();
+        self.comparison_model.set_vec(rows);
     }
 
     /// 组件句柄（自检与截图流程需要访问它）。
@@ -2556,6 +2828,16 @@ impl AppState {
 
     pub fn project(&self) -> &Project {
         self.handle.project()
+    }
+
+    /// 应用级设置（只读），供自检核对"设置真的被记住并落盘了"。
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// 当前项目 project.json 的绝对路径（自检用来核对"到底有没有落盘"）。
+    pub fn project_json_path(&self) -> PathBuf {
+        self.handle.project_json_path()
     }
 
     pub fn is_recording(&self) -> bool {
@@ -2713,6 +2995,9 @@ impl AppState {
         if let Some(t) = setup.at {
             self.seek(t);
         }
+        if setup.settings {
+            self.open_settings();
+        }
         // 自动滚动的初始状态：直接把位置对齐到目标，避免截图时还在动画中
         let target = {
             let st = self.current_state();
@@ -2753,6 +3038,26 @@ fn ticks_for(r: &Rehearsal, selected: Option<usize>) -> Vec<EventTick> {
             time_label: SharedString::from(format_time(e.time()).as_str()),
         })
         .collect()
+}
+
+fn read_camera_index(rehearsal_dir: &Path) -> Vec<(f64, PathBuf)> {
+    let index = rehearsal_dir.join("camera/frames.csv");
+    let Ok(contents) = std::fs::read_to_string(index) else { return Vec::new() };
+    let mut frames: Vec<(f64, PathBuf)> = contents
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (millis, name) = line.split_once(',')?;
+            let millis = millis.parse::<f64>().ok()?;
+            let name_path = Path::new(name.trim());
+            if name_path.components().count() != 1 || name_path.file_name()?.to_string_lossy() != name.trim() {
+                return None;
+            }
+            Some((millis.max(0.0) / 1000.0, rehearsal_dir.join("camera/frames").join(name_path)))
+        })
+        .collect();
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    frames
 }
 
 /// 生成波形填充包络的 SVG path（viewbox 固定为 1000 × 100）。
@@ -2847,7 +3152,12 @@ pub fn wire(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     }
 
     with_args!(on_mode_request, |s, i: i32| s.set_mode(Mode::from_index(i)));
+    simple!(on_comparison_toggle, |s| s.toggle_comparison());
+    with_args!(on_comparison_select, |s, slot: i32, delta: i32| {
+        s.select_comparison_run(slot, delta)
+    });
     simple!(on_record_toggle, |s| s.toggle_recording());
+    simple!(on_camera_toggle, |s| s.toggle_camera_setting());
     simple!(on_play_toggle, |s| s.play_toggle());
     simple!(on_stop_playback, |s| s.stop_playback());
     simple!(on_canvas_double_click, |s| s.canvas_double_click());
@@ -2913,6 +3223,30 @@ pub fn wire(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     simple!(on_script_autoscroll_toggle, |s| s.toggle_script_autoscroll());
     with_args!(on_script_font_set, |s, level: i32| s.set_script_font_level(level));
     simple!(on_teleprompter_toggle, |s| s.toggle_teleprompter());
+
+    // ---- 设置对话框 ----
+    simple!(on_settings_open, |s| s.open_settings());
+    simple!(on_settings_close, |s| s.close_settings());
+    with_args!(on_settings_set_accent, |s, hex: SharedString| {
+        s.set_accent_setting(hex.as_str())
+    });
+    with_args!(on_settings_set_page_size, |s, w: i32, h: i32| {
+        s.set_default_page_size(w, h)
+    });
+    with_args!(on_settings_set_anim, |s, k: SharedString| s.set_default_anim(k.as_str()));
+    with_args!(on_settings_set_anim_duration, |s, d: f32| {
+        s.nudge_default_anim_duration(d as f64)
+    });
+    with_args!(on_settings_set_script_font, |s, f: i32| s.set_default_script_font(f));
+    with_args!(on_settings_set_audio, |s, dev: SharedString| {
+        s.set_audio_device(dev.as_str())
+    });
+    simple!(on_settings_set_autosave, |s| s.toggle_autosave());
+    simple!(on_settings_apply_current_page, |s| s.apply_default_page_to_current());
+    simple!(on_settings_open_data_dir, |s| s.open_data_dir());
+
+    // ---- 顶栏最大化 / 还原 ----
+    simple!(on_maximize_toggle, |s| s.toggle_maximize());
 }
 
 /// 宏在同模块内展开，私有方法可以直接调用；这个小包装只是为了让
@@ -2920,6 +3254,216 @@ pub fn wire(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
 impl AppState {
     pub fn set_status_public(&mut self, s: String) {
         self.set_status(s);
+    }
+}
+
+// ==================== 应用级设置 ====================
+
+impl AppState {
+    /// 把设置里的强调色写到 Theme 全局（所有引用 Theme.accent 的地方实时刷新）。
+    pub fn apply_accent(&mut self, hex: &str) {
+        let (r, g, b, _) = parse_hex_color(hex).unwrap_or((0x4c, 0x8d, 0xff, 0xff));
+        let color = slint::Color::from_argb_u8(255, r, g, b);
+        self.ui.global::<Theme>().set_accent(color);
+    }
+
+    /// 应用窗口几何：位置 / 尺寸 / 最大化态。启动时调用；哨兵值表示"未设定"。
+    fn apply_window_geometry(&self) {
+        let win = self.ui.window();
+        if self.settings.window_x != i32::MAX && self.settings.window_y != i32::MAX {
+            win.set_position(PhysicalPosition::new(self.settings.window_x, self.settings.window_y));
+        }
+        if self.settings.window_w > 0 && self.settings.window_h > 0 {
+            win.set_size(PhysicalSize::new(self.settings.window_w, self.settings.window_h));
+        }
+        if self.settings.window_maximized {
+            win.set_maximized(true);
+        }
+    }
+
+    /// 顶栏「最大化 / 还原」按钮：切换窗口最大化，并记录还原尺寸。
+    pub fn toggle_maximize(&mut self) {
+        let win = self.ui.window();
+        let next = !win.is_maximized();
+        if next {
+            // 只在"即将最大化"时记录当前普通态几何，作为之后还原的目标。
+            // 反过来（还原时）不能记录——那一刻的 size/pos 是最大化后的屏幕尺寸。
+            let size = win.size();
+            let pos = win.position();
+            self.settings.window_w = size.width;
+            self.settings.window_h = size.height;
+            self.settings.window_x = pos.x;
+            self.settings.window_y = pos.y;
+        }
+        win.set_maximized(next);
+        self.settings.window_maximized = next;
+        self.persist_settings();
+    }
+
+    /// 持久化设置到 <root>/settings.json。
+    fn persist_settings(&mut self) {
+        let root = self.store.root().to_path_buf();
+        self.settings.save(&root);
+    }
+
+    /// 项目数据落盘：受「自动保存」开关控制（关闭时需手动 Ctrl+S）。
+    fn save_project(&mut self) {
+        if self.settings.autosave {
+            let _ = self.handle.save();
+        }
+    }
+
+    /// 无条件下落盘（用于 Ctrl+S 等显式保存）。
+    fn save_project_force(&mut self) {
+        let _ = self.handle.save();
+    }
+
+    /// 打开设置对话框：填充当前设置到 UI，再显示。
+    /// 数据根目录（项目 / 录音 / 资源 / settings.json 的实际落盘位置）。
+    ///
+    /// 默认 `%APPDATA%\slidetrace`（见 `storage::Store::default_root`）——刻意放在系统
+    /// 数据目录里，不往用户可见目录里塞东西。设置对话框只把它显示出来，不做迁移、不可改；
+    /// 想换位置用命令行 `--root`。
+    pub fn data_dir(&self) -> String {
+        self.store.root().display().to_string()
+    }
+
+    /// 把数据目录路径刷进 UI（启动时一次 + 每次打开设置对话框一次）。
+    fn refresh_data_dir(&mut self) {
+        let dir = self.data_dir();
+        self.ui.set_settings_data_dir(SharedString::from(dir));
+    }
+
+    /// 在系统文件管理器里打开数据根目录（设置对话框的「打开文件夹」）。
+    pub fn open_data_dir(&mut self) {
+        let dir = self.store.root().to_path_buf();
+        // `--root` 指向一个还没建的目录时，先建出来，否则 explorer 会落到别的地方。
+        if !dir.exists() {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                self.set_status(format!("数据目录不可用：{e}"));
+                return;
+            }
+        }
+        // 用 explorer 打开目录而不是 ShellExecute "open"：前者对「目录」语义明确，
+        // 不会因为关联程序被改过而拿一个文件夹去启动别的东西。
+        let spawned = if cfg!(windows) {
+            std::process::Command::new("explorer").arg(&dir).spawn()
+        } else {
+            std::process::Command::new("open").arg(&dir).spawn()
+        };
+        match spawned {
+            Ok(_) => self.set_status(format!("已打开数据目录：{}", dir.display())),
+            Err(e) => self.set_status(format!("打开数据目录失败：{e}")),
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        let s = &self.settings;
+        self.ui.set_settings_accent(SharedString::from(s.accent.as_str()));
+        let (pw, ph) = s.clamped_page();
+        self.ui.set_settings_page_w(pw as i32);
+        self.ui.set_settings_page_h(ph as i32);
+        self.ui.set_settings_anim_kind(SharedString::from(s.anim_kind.as_str()));
+        self.ui.set_settings_anim_duration(SharedString::from(format!("{:.2}s", s.clamped_anim_duration())));
+        self.ui.set_settings_script_font(s.script_font_level);
+        self.ui.set_settings_audio_device(SharedString::from(s.audio_input_device.as_str()));
+        let mut devs: Vec<SharedString> = vec![SharedString::from("")];
+        for d in list_input_devices() {
+            devs.push(SharedString::from(d));
+        }
+        self.ui
+            .set_settings_audio_devices(ModelRc::from(Rc::new(VecModel::from(devs))));
+        self.ui.set_settings_autosave(s.autosave);
+        self.refresh_data_dir();
+        self.ui.set_settings_visible(true);
+    }
+
+    pub fn close_settings(&mut self) {
+        self.ui.set_settings_visible(false);
+    }
+
+    /// 强调色：写 Theme + 记忆 + 刷新对话框高亮。
+    pub fn set_accent_setting(&mut self, hex: &str) {
+        self.apply_accent(hex);
+        self.settings.accent = hex.to_string();
+        self.ui.set_settings_accent(SharedString::from(hex));
+        self.persist_settings();
+    }
+
+    /// 默认页面尺寸（新建项目时生效）。
+    pub fn set_default_page_size(&mut self, w: i32, h: i32) {
+        self.settings.page_w = (w as f64).clamp(320.0, 4096.0);
+        self.settings.page_h = (h as f64).clamp(240.0, 4096.0);
+        let (pw, ph) = self.settings.clamped_page();
+        self.ui.set_settings_page_w(pw as i32);
+        self.ui.set_settings_page_h(ph as i32);
+        self.persist_settings();
+        self.set_status(format!("默认页面尺寸：{pw:.0} × {ph:.0}（新建项目时生效）"));
+    }
+
+    /// 把当前项目页面尺寸设为默认尺寸。
+    pub fn apply_default_page_to_current(&mut self) {
+        let (w, h) = self.settings.clamped_page();
+        {
+            let p = self.handle.project_mut();
+            p.page_size = Size::new(w, h);
+            p.touch();
+        }
+        self.push_static_models();
+        self.save_project_force();
+        self.set_status(format!("已将当前项目页面尺寸设为 {w:.0} × {h:.0}"));
+        self.refresh(true);
+    }
+
+    /// 新元素的默认出现动效（来自设置）。
+    fn default_anim_spec(&self) -> AnimationSpec {
+        let kind = AnimationKind::parse(&self.settings.anim_kind);
+        AnimationSpec::new(kind, self.settings.clamped_anim_duration())
+    }
+
+    pub fn set_default_anim(&mut self, kind: &str) {
+        self.settings.anim_kind = AnimationKind::parse(kind).as_str().to_string();
+        self.ui.set_settings_anim_kind(SharedString::from(self.settings.anim_kind.as_str()));
+        self.persist_settings();
+        self.set_status(format!("新元素默认动效：{}", AnimationKind::parse(kind).label()));
+    }
+
+    pub fn nudge_default_anim_duration(&mut self, delta: f64) {
+        let next = (self.settings.anim_duration + delta).clamp(0.0, crate::model::element::MAX_ANIMATION_DURATION);
+        self.settings.anim_duration = next;
+        self.ui
+            .set_settings_anim_duration(SharedString::from(format!("{next:.2}s")));
+        self.persist_settings();
+    }
+
+    pub fn set_default_script_font(&mut self, level: i32) {
+        self.settings.script_font_level = level.clamp(0, 2);
+        self.ui.set_settings_script_font(self.settings.script_font_level);
+        self.persist_settings();
+        // 立即套用到当前会话（并把这一档记成以后的启动默认），
+        // 否则用户点了「大」却看不到任何变化，会以为设置没生效。
+        self.set_script_font_level(self.settings.script_font_level);
+        let name = ["小", "中", "大"][self.settings.script_font_level as usize];
+        self.set_status(format!("讲稿字号：{name}（并记为默认）"));
+    }
+
+    pub fn set_audio_device(&mut self, device: &str) {
+        self.settings.audio_input_device = device.to_string();
+        self.ui.set_settings_audio_device(SharedString::from(device));
+        self.persist_settings();
+        let name = if device.is_empty() { "默认设备" } else { device };
+        self.set_status(format!("录音设备（下次录制生效）：{name}"));
+    }
+
+    pub fn toggle_autosave(&mut self) {
+        self.settings.autosave = !self.settings.autosave;
+        self.ui.set_settings_autosave(self.settings.autosave);
+        self.persist_settings();
+        self.set_status(if self.settings.autosave {
+            "自动保存：开（改动即时落盘）".to_string()
+        } else {
+            "自动保存：关（仅 Ctrl+S 时保存）".to_string()
+        });
     }
 }
 
@@ -2933,6 +3477,34 @@ fn make_state(ui: &AppWindow, store: Store, handle: ProjectHandle) -> Rc<RefCell
     )));
     state.borrow().bind_models();
     wire(ui, &state);
+    // 关闭窗口时把当前几何（尺寸 / 位置 / 最大化）落盘，下次启动恢复。
+    {
+        let close_root = state.borrow().store.root().to_path_buf();
+        let state_for_close = Rc::clone(&state);
+        let ui_owned = ui.clone_strong();
+        ui.window().on_close_requested(move || {
+            if let Ok(mut app) = state_for_close.try_borrow_mut() {
+                if app.is_recording() {
+                    app.stop_recording();
+                }
+            }
+            let w = ui_owned.window();
+            let mut s = Settings::load(&close_root);
+            if w.is_maximized() {
+                s.window_maximized = true;
+            } else {
+                s.window_maximized = false;
+                let size = w.size();
+                let pos = w.position();
+                s.window_w = size.width;
+                s.window_h = size.height;
+                s.window_x = pos.x;
+                s.window_y = pos.y;
+            }
+            s.save(&close_root);
+            CloseRequestResponse::HideWindow
+        });
+    }
     state
 }
 

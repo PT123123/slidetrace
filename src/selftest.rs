@@ -19,10 +19,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
-use crate::app::{AppMode, AppState, AppWindow, Mode};
+use crate::app::{AppMode, AppState, AppWindow, Mode, Theme};
 use crate::model::element::AnimationKind;
+use crate::settings::Settings;
 use crate::storage::{ProjectHandle, Store};
 use crate::timeline::{
     hit_test_appeared_element, nearest_stroke_time, reveal_time, TimelineEvent,
@@ -907,6 +908,207 @@ pub fn run(store: Store, handle: ProjectHandle) -> Result<(), String> {
             "提词器可再次收起",
             "-",
         );
+    }
+
+    println!("\n== 12. 应用级设置（settings.json）与窗口几何 ==");
+    {
+        let root = store.root().to_path_buf();
+        // 记下当前项目，收尾时切回去（本段会新建一个临时项目来验"默认页面尺寸"）
+        let original_slug = state
+            .borrow()
+            .project_json_path()
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // ---- 强调色：写进 Theme 全局 → 全应用即时生效 ----
+        state.borrow_mut().set_accent_setting("#22c55e");
+        let got = state.borrow().ui().global::<Theme>().get_accent();
+        c.ok(
+            got == slint::Color::from_argb_u8(255, 0x22, 0xc5, 0x5e),
+            "强调色写入 Theme 全局（不重启即全局刷新）",
+            format!("{got:?}"),
+        );
+        let reloaded = Settings::load(&root);
+        c.ok(
+            reloaded.accent == "#22c55e",
+            "强调色落盘到 settings.json",
+            reloaded.accent.clone(),
+        );
+
+        // ---- 设置对话框：打开时把当前设置 + 录音设备列表填进去 ----
+        state.borrow_mut().open_settings();
+        let (vis, devs) = {
+            let s = state.borrow();
+            (
+                s.ui().get_settings_visible(),
+                s.ui().get_settings_audio_devices().row_count(),
+            )
+        };
+        c.ok(vis, "设置对话框可以打开", format!("visible={vis}"));
+        c.ok(
+            devs >= 1,
+            "录音设备列表至少含「默认设备」一项",
+            format!("{devs} 项"),
+        );
+        state.borrow_mut().close_settings();
+        c.ok(
+            !state.borrow().ui().get_settings_visible(),
+            "设置对话框可以关闭",
+            "-",
+        );
+
+        // ---- 默认页面尺寸：新建项目套用；也能一键应用到当前项目 ----
+        state.borrow_mut().set_default_page_size(1920, 1080);
+        state.borrow_mut().new_project();
+        // 这个临时项目只是为了验证"新建项目套用默认尺寸"，收尾要删掉：
+        // 否则它会被下一次启动当成"最近项目"打开，把自检前几段全带偏。
+        let temp_dir = state
+            .borrow()
+            .project_json_path()
+            .parent()
+            .map(|d| d.to_path_buf());
+        let (pw, ph) = {
+            let s = state.borrow();
+            (s.project().page_size.w, s.project().page_size.h)
+        };
+        c.ok(
+            pw == 1920.0 && ph == 1080.0,
+            "新建项目套用设置里的默认页面尺寸",
+            format!("{pw:.0} × {ph:.0}"),
+        );
+        state.borrow_mut().set_default_page_size(1024, 768);
+        state.borrow_mut().apply_default_page_to_current();
+        let (aw, ah) = {
+            let s = state.borrow();
+            (s.project().page_size.w, s.project().page_size.h)
+        };
+        c.ok(
+            aw == 1024.0 && ah == 768.0,
+            "「应用到当前项目」改掉当前项目页面尺寸",
+            format!("{aw:.0} × {ah:.0}"),
+        );
+
+        // ---- 默认动效 / 时长：新元素创建时就带上 ----
+        state.borrow_mut().set_mode(Mode::Create);
+        state.borrow_mut().set_default_anim("none");
+        state.borrow_mut().nudge_default_anim_duration(0.05); // 0.35 → 0.40
+        state.borrow_mut().toolbar("tool-text");
+        click(&state, 120.0, 120.0);
+        state.borrow_mut().end_edit();
+        let anim = {
+            let s = state.borrow();
+            let p = s.project();
+            p.pages[p.current_page]
+                .elements
+                .last()
+                .map(|e| (e.animation.kind, e.animation.duration))
+        };
+        c.ok(
+            matches!(anim, Some((AnimationKind::None, d)) if (d - 0.40).abs() < 1e-6),
+            "新元素套用设置里的默认动效与时长",
+            format!("{anim:?}"),
+        );
+
+        // ---- 讲稿默认字号（注意：`script_level` 是"完整/提示/关键词"档位，
+        //      字号档位是另一个属性 `script_font_level`）----
+        state.borrow_mut().set_default_script_font(2);
+        c.ok(
+            state.borrow().ui().get_script_font_level() == 2,
+            "讲稿默认字号可设为「大」，并立刻套用到当前会话",
+            state.borrow().ui().get_script_font_level(),
+        );
+
+        // ---- 录音设备 ----
+        state.borrow_mut().set_audio_device("");
+        c.ok(
+            state.borrow().settings().audio_input_device.is_empty(),
+            "录音设备可切回「默认设备」",
+            "-",
+        );
+
+        // ---- 自动保存：关掉后制作改动不落盘，Ctrl+S 是唯一出口 ----
+        state.borrow_mut().set_mode(Mode::Create);
+        if !state.borrow().settings().autosave {
+            state.borrow_mut().toggle_autosave();
+        }
+        state.borrow_mut().handle_save(); // 先写一次作为基准
+        let json_path = state.borrow().project_json_path();
+        let before = std::fs::read_to_string(&json_path).unwrap_or_default();
+        state.borrow_mut().toggle_autosave(); // → 关
+        state.borrow_mut().toolbar("tool-text");
+        click(&state, 300.0, 300.0);
+        state.borrow_mut().end_edit();
+        let after = std::fs::read_to_string(&json_path).unwrap_or_default();
+        c.ok(
+            !before.is_empty() && after == before,
+            "关掉自动保存后，制作改动不落盘",
+            format!("磁盘仍为 {} 字节", after.len()),
+        );
+        state.borrow_mut().key_action("s", true, false);
+        let forced = std::fs::read_to_string(&json_path).unwrap_or_default();
+        c.ok(
+            forced != before,
+            "Ctrl+S 仍可强制保存（关掉自动保存时的出口）",
+            format!("{} → {} 字节", before.len(), forced.len()),
+        );
+        state.borrow_mut().toggle_autosave();
+        c.ok(state.borrow().settings().autosave, "自动保存可以重新打开", "-");
+
+        // ---- 最大化 / 还原：状态与几何都要被记住 ----
+        let was = state.borrow().settings().window_maximized;
+        state.borrow_mut().toggle_maximize();
+        let mid = state.borrow().settings().window_maximized;
+        c.ok(
+            mid != was,
+            "点「最大化」切到最大化态，并记录还原尺寸",
+            format!("{was} → {mid}"),
+        );
+        state.borrow_mut().toggle_maximize();
+        let back = state.borrow().settings().window_maximized;
+        c.ok(back == was, "再点一次还原", format!("{mid} → {back}"));
+        let reloaded2 = Settings::load(&root);
+        c.ok(
+            reloaded2.window_maximized == back,
+            "窗口最大化态落盘（下次启动恢复）",
+            format!("maximized={}", reloaded2.window_maximized),
+        );
+        c.ok(
+            reloaded2.window_w > 0 && reloaded2.window_h > 0,
+            "窗口尺寸落盘（下次启动恢复尺寸）",
+            format!("{}×{}", reloaded2.window_w, reloaded2.window_h),
+        );
+
+        // ---- 数据目录：设置里展示的就是真实落盘位置 ----
+        // （只断言属性内容：open_data_dir() 会真的拉起资源管理器窗口，自检里不调。）
+        {
+            let shown = state.borrow().ui().get_settings_data_dir().to_string();
+            let actual = state.borrow().data_dir();
+            c.ok(
+                !shown.is_empty() && shown == actual,
+                "设置里展示的数据目录 == 实际落盘位置",
+                shown.clone(),
+            );
+            c.ok(
+                shown == root.display().to_string(),
+                "数据目录指向 store 根（projects / assets / settings.json 都在这里）",
+                shown,
+            );
+        }
+
+        // ---- 收尾：设置恢复默认 + 切回原项目，别给下一次运行留脏状态 ----
+        state.borrow_mut().set_accent_setting("#4c8dff");
+        state.borrow_mut().set_default_page_size(1280, 720);
+        state.borrow_mut().set_default_anim("fade");
+        state.borrow_mut().nudge_default_anim_duration(-0.05);
+        state.borrow_mut().set_default_script_font(1);
+        if !original_slug.is_empty() {
+            state.borrow_mut().open_project(&original_slug);
+        }
+        if let Some(d) = temp_dir {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     println!("\n== 结果：{} 项通过 / {} 项失败 ==", c.passed, c.failed);

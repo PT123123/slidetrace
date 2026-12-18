@@ -11,7 +11,8 @@
 // 之所以用 `<=>` 而不是单向绑定：单向绑定会在用户第一次拖动时被打断
 // （Slint 里赋值会使绑定失效），之后自动滚动就再也不生效了。
 
-import { Theme, ScriptRow, ChipButton, SectionLabel } from "theme.slint";
+import { ScriptRow, ChipButton, SectionLabel } from "theme.slint";
+import { Theme } from "theme_global.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export component ScriptPanel inherits Rectangle {

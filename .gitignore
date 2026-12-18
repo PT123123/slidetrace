@@ -4,4 +4,5 @@
 *.tmp
 
 /.openclaw-verify
+/.workbuddy
 

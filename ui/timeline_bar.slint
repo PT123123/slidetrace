@@ -8,7 +8,8 @@
 // 命中哪个刻度、拖到什么时间、要不要 seek，全部由状态机判定，
 // UI 这一侧不做任何时间换算，避免两套时间。
 
-import { Theme, EventTick, ChipButton, SectionLabel } from "theme.slint";
+import { EventTick, ChipButton, SectionLabel } from "theme.slint";
+import { Theme } from "theme_global.slint";
 
 export component TimelineBar inherits Rectangle {
     in property <[EventTick]> ticks: [];

@@ -1,0 +1,20 @@
+// 主题色板（深色底 + 浅色画布：画布本身是"纸"，UI 是"桌面"）。
+//
+// 单独放在根模块可直接引用的文件里，并由 main.slint 用 `export *` 再次导出，
+// 这样 Slint 才会把它生成为 Rust 可访问的全局（ui.global::<Theme>()），
+// 应用端才能在运行时修改 accent 并即时刷新所有引用 Theme.accent 的地方。
+
+export global Theme {
+    in-out property <color> bg: #12151c;
+    in-out property <color> panel: #1a1f28;
+    in-out property <color> panel-2: #232a35;
+    in-out property <color> line: #333c4a;
+    in-out property <color> text: #e7ecf3;
+    in-out property <color> text-dim: #96a1b3;
+    in-out property <color> accent: #4c8dff;
+    in-out property <color> accent-2: #22c55e;
+    in-out property <color> danger: #ef4444;
+    in-out property <color> warn: #f59e0b;
+    in-out property <color> stage: #f7f8fa;
+    in-out property <color> stroke-default: #e11d48;
+}

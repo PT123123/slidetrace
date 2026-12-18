@@ -4,11 +4,17 @@
 // Inspector 等高级面板默认折叠、按需展开。
 // 演讲模式（Present）进一步收缩为 画布 + 必要控制。
 
-import { Theme, ChipButton, SectionLabel, AppMode, CanvasTool, ElementVisual, StrokeVisual, EventTick, ScriptRow, PageRow } from "theme.slint";
+import { ChipButton, SectionLabel, AppMode, CanvasTool, ElementVisual, StrokeVisual, EventTick, ScriptRow, PageRow, CompareRow } from "theme.slint";
+// 主题色板全局：从这里导入以便主窗口内使用，并用 `export *` 再次导出，
+// 让 Slint 把它生成为 Rust 可访问的全局（ui.global::<Theme>()）。
+import { Theme } from "theme_global.slint";
+export * from "theme_global.slint";
 import { Canvas } from "canvas.slint";
 import { ScriptPanel } from "script_panel.slint";
 import { TimelineBar } from "timeline_bar.slint";
 import { ScrollView } from "std-widgets.slint";
+import { SettingsDialog } from "settings.slint";
+
 // 顶栏上的 Record 按钮：全应用最显眼的控件。
 component RecordButton inherits Rectangle {
     in property <bool> recording: false;
@@ -51,6 +57,29 @@ export component AppWindow inherits Window {
     in-out property <bool> playing: false;
     in-out property <bool> inspector-open: false;
     in-out property <string> status: "就绪";
+    in-out property <bool> camera-enabled: false;
+    in-out property <string> camera-status: "摄像头未录制";
+    in property <image> camera-frame;
+    in property <bool> has-camera-frame: false;
+
+    // ================= 设置对话框 =================
+    in-out property <bool> settings-visible: false;
+    in-out property <bool> comparison-visible: false;
+    in property <[CompareRow]> comparison-rows: [];
+    in-out property <string> comparison-left-name: "";
+    in-out property <string> comparison-right-name: "";
+    in-out property <string> comparison-left-total: "";
+    in-out property <string> comparison-right-total: "";
+    in-out property <string> settings-accent: "#4c8dff";
+    in-out property <int> settings-page-w: 1280;
+    in-out property <int> settings-page-h: 720;
+    in-out property <string> settings-anim-kind: "fade";
+    in-out property <string> settings-anim-duration: "0.35s";
+    in-out property <int> settings-script-font: 1;
+    in-out property <string> settings-audio-device: "";
+    in property <[string]> settings-audio-devices: [];
+    in-out property <bool> settings-autosave: true;
+    in-out property <string> settings-data-dir: "";
 
     // ================= 顶栏 =================
     in-out property <string> project-name: "未命名项目";
@@ -132,7 +161,10 @@ export component AppWindow inherits Window {
 
     // ================= 回调 =================
     callback mode-request(int);
+    callback comparison-toggle();
+    callback comparison-select(int, int);
     callback record-toggle();
+    callback camera-toggle();
     callback play-toggle();
     callback stop-playback();
     callback toolbar(string);
@@ -162,6 +194,22 @@ export component AppWindow inherits Window {
     callback script-font-set(int);
     callback teleprompter-toggle();
 
+    // 设置对话框相关回调
+    callback settings-open();
+    callback settings-close();
+    callback settings-set-accent(string);
+    callback settings-set-page-size(int, int);
+    callback settings-set-anim(string);
+    callback settings-set-anim-duration(float);
+    callback settings-set-script-font(int);
+    callback settings-set-audio(string);
+    callback settings-set-autosave();
+    callback settings-apply-current-page();
+    // 在数据目录里打开文件夹（用系统文件管理器）
+    callback settings-open-data-dir();
+    // 顶栏最大化 / 还原
+    callback maximize-toggle();
+
     // 全局快捷键。
     // Slint 的事件传播是「焦点元素 → 逐级向上冒泡」，所以当文本输入框有焦点时
     // 它先吃掉按键，这里的全局快捷键不会干扰打字；另外编辑中一律 reject 兜底。
@@ -169,6 +217,14 @@ export component AppWindow inherits Window {
         key-pressed(event) => {
             if (root.editing-id != "") {
                 return reject;
+            }
+            // 设置弹窗是模态的：Esc 关闭，其余按键一律吞掉，
+            // 避免"在弹窗里按键，却把背后的画布 / 模式改了"。
+            if (root.settings-visible) {
+                if (event.text == "\u{1b}") {
+                    root.settings-close();
+                }
+                return accept;
             }
             root.key-action(event.text, event.modifiers.control, event.modifiers.shift);
             return accept;
@@ -249,6 +305,12 @@ export component AppWindow inherits Window {
                     clicked => { root.mode-request(2); }
                 }
                 ChipButton {
+                    label: root.comparison-visible ? "返回回放" : "⇄ 演练对比";
+                    active: root.comparison-visible;
+                    visible: root.mode == AppMode.review;
+                    clicked => { root.comparison-toggle(); }
+                }
+                ChipButton {
                     label: "⛶ 演讲";
                     active: false;
                     visible: root.mode != AppMode.present;
@@ -267,6 +329,17 @@ export component AppWindow inherits Window {
                     clicked => { root.mode-request(0); }
                 }
 
+                ChipButton {
+                    label: "⚙ 设置";
+                    active: root.settings-visible;
+                    clicked => { root.settings-open(); }
+                }
+                ChipButton {
+                    label: root.maximized ? "❐ 还原" : "⛶ 最大化";
+                    active: false;
+                    clicked => { root.maximize-toggle(); }
+                }
+
                 RecordButton {
                     recording: root.recording;
                     dimmed: root.mode == AppMode.present;
@@ -283,7 +356,7 @@ export component AppWindow inherits Window {
             spacing: 0;
 
             // ---------- 左：页面栏 ----------
-            if root.mode != AppMode.present : Rectangle {
+            if root.mode != AppMode.present && !root.comparison-visible : Rectangle {
                 width: 156px;
                 background: Theme.panel;
                 border-width: 1px;
@@ -404,7 +477,57 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                Canvas {
+                if root.comparison-visible : Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            height: 56px;
+                            spacing: 8px;
+                            SectionLabel { text: "跨场复盘  SECTION COMPARISON"; horizontal-stretch: 1; }
+                            ChipButton { label: "‹ 左场"; clicked => { root.comparison-select(0, -1); } }
+                            Text { text: root.comparison-left-name + "  ·  总时长 " + root.comparison-left-total; color: Theme.text; vertical-alignment: center; }
+                            ChipButton { label: "左场 ›"; clicked => { root.comparison-select(0, 1); } }
+                            ChipButton { label: "‹ 右场"; clicked => { root.comparison-select(1, -1); } }
+                            Text { text: root.comparison-right-name + "  ·  总时长 " + root.comparison-right-total; color: Theme.text; vertical-alignment: center; }
+                            ChipButton { label: "右场 ›"; clicked => { root.comparison-select(1, 1); } }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.line; }
+                        HorizontalLayout {
+                            height: 30px;
+                            Text { width: 28%; text: "讲稿段落"; color: Theme.text-dim; font-size: 11px; vertical-alignment: center; }
+                            Text { width: 34%; text: root.comparison-left-name; color: Theme.accent; font-size: 11px; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: root.comparison-right-name; color: Theme.accent; font-size: 11px; vertical-alignment: center; }
+                        }
+                        compare-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: 6px;
+                                for row in root.comparison-rows : Rectangle {
+                                    height: max(86px, item-layout.preferred-height + 18px);
+                                    background: Theme.panel;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+                                    item-layout := HorizontalLayout {
+                                        padding: 9px;
+                                        spacing: 12px;
+                                        Text { width: 28%; text: "[" + row.section-id + "] " + row.section-text; color: Theme.text; font-size: 12px; wrap: word-wrap; vertical-alignment: center; }
+                                        Text { width: 34%; text: row.left-summary; color: Theme.text-dim; font-size: 11px; wrap: word-wrap; vertical-alignment: center; }
+                                        Text { horizontal-stretch: 1; text: row.right-summary; color: Theme.text-dim; font-size: 11px; wrap: word-wrap; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                        }
+                        Text { height: 22px; text: "段落未标记时显示“未标记”；Reveal / Hide 时点以该段落 ScriptMark 为 0 秒。此视图只读。"; color: Theme.text-dim; font-size: 11px; vertical-alignment: center; }
+                    }
+                }
+                if !root.comparison-visible : Canvas {
                     vertical-stretch: 1;
                     page-w: root.page-w;
                     page-h: root.page-h;
@@ -427,7 +550,7 @@ export component AppWindow inherits Window {
             }
 
             // ---------- 右：Inspector（默认折叠） ----------
-            if root.mode != AppMode.present : Rectangle {
+            if root.mode != AppMode.present && !root.comparison-visible : Rectangle {
                 width: root.inspector-open ? 268px : 26px;
                 background: Theme.panel;
                 border-width: 1px;
@@ -659,9 +782,20 @@ export component AppWindow inherits Window {
 
                     Rectangle { height: 1px; background: Theme.line; }
                     SectionLabel { height: 18px; text: "摄像头  CAMERA"; }
+                    ChipButton {
+                        label: root.camera-enabled ? "摄像头轨：开启" : "摄像头轨：关闭";
+                        active: root.camera-enabled;
+                        clicked => { root.camera-toggle(); }
+                    }
+                    if root.has-camera-frame : Image {
+                        height: 112px;
+                        width: parent.width;
+                        source: root.camera-frame;
+                        image-fit: contain;
+                    }
                     Text {
-                        height: 60px;
-                        text: "V1 未实现。预留为独立轨道与 Rehearsal.audio 并列，录制接口复用 audio::Recorder trait，详见 README。";
+                        height: 42px;
+                        text: root.camera-status;
                         color: Theme.text-dim;
                         font-size: 11px;
                         wrap: word-wrap;
@@ -717,7 +851,7 @@ export component AppWindow inherits Window {
             time-label: root.position-label;
             duration-label: root.duration-label;
             status: root.status;
-            editable: root.mode == AppMode.review;
+            editable: root.mode == AppMode.review && !root.comparison-visible;
             has-selection: root.has-selection;
             selection-x: root.selection-x;
             selection-label: root.selection-label;
@@ -746,5 +880,31 @@ export component AppWindow inherits Window {
                 vertical-alignment: center;
             }
         }
+    }
+
+    // ==================== 设置对话框（顶层覆盖层，独立于主布局） ====================
+        SettingsDialog {
+            open: root.settings-visible;
+        accent: root.settings-accent;
+        page-w: root.settings-page-w;
+        page-h: root.settings-page-h;
+        anim-kind: root.settings-anim-kind;
+        anim-duration: root.settings-anim-duration;
+        script-font: root.settings-script-font;
+        audio-device: root.settings-audio-device;
+        audio-devices: root.settings-audio-devices;
+        autosave: root.settings-autosave;
+        data-dir: root.settings-data-dir;
+
+        close => { root.settings-close(); }
+        set-accent(s) => { root.settings-set-accent(s); }
+        set-page-size(w, h) => { root.settings-set-page-size(w, h); }
+        set-anim(k) => { root.settings-set-anim(k); }
+        set-anim-duration(d) => { root.settings-set-anim-duration(d); }
+        set-script-font(f) => { root.settings-set-script-font(f); }
+        set-audio(dev) => { root.settings-set-audio(dev); }
+        set-autosave => { root.settings-set-autosave(); }
+        apply-current-page => { root.settings-apply-current-page(); }
+        open-data-dir => { root.settings-open-data-dir(); }
     }
 }

@@ -22,6 +22,37 @@ fn default_source() -> String {
     "mic".to_string()
 }
 
+/// Final state of the optional camera media written beside `rehearsal.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraFileStatus {
+    Complete,
+    Capturing,
+    /// Capture stopped by the user; the available frames remain playable.
+    Stopped,
+    /// Capture ended after a device/stream error; the partial recording remains playable.
+    Partial,
+    /// The process ended before the camera manifest was finalized.
+    #[default]
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoRef {
+    /// Relative path inside this rehearsal directory.
+    pub file: String,
+    #[serde(default)]
+    pub frame_count: u64,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub dropped_frames: u64,
+    #[serde(default)]
+    pub status: CameraFileStatus,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 impl AudioRef {
     pub fn mic(sample_rate: u32, channels: u16, frames: u64) -> Self {
         Self {
@@ -57,6 +88,9 @@ pub struct Rehearsal {
     pub start_page_id: PageId,
     #[serde(default)]
     pub audio: Option<AudioRef>,
+    /// Optional camera media. Older rehearsal files omit it and stay valid.
+    #[serde(default)]
+    pub video: Option<VideoRef>,
     /// 时间轴事件，按 `t` 升序。
     #[serde(default)]
     pub events: Vec<TimelineEvent>,
@@ -73,6 +107,7 @@ impl Rehearsal {
             duration: 0.0,
             start_page_id: start_page_id.into(),
             audio: None,
+            video: None,
             events: Vec::new(),
             strokes: Vec::new(),
         }
@@ -107,6 +142,25 @@ impl Rehearsal {
             .unwrap_or(self.events.len());
         self.events.insert(pos, ev);
         pos
+    }
+
+    /// 把所有 `t >= after_t` 的事件平移 `delta` 秒（用于 Punch-in 替换音频后
+    /// 保持事件与声音同步）。返回受影响的事件数量。
+    pub fn shift_events_after(&mut self, after_t: f64, delta: f64) -> usize {
+        if delta == 0.0 {
+            return 0;
+        }
+        let mut count = 0;
+        for ev in &mut self.events {
+            if ev.time() >= after_t {
+                ev.set_time(ev.time() + delta);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            sort_events(&mut self.events);
+        }
+        count
     }
 
     /// 删除第 `index` 个事件并返回它；越界返回 `None`。
@@ -190,6 +244,85 @@ pub struct RehearsalMeta {
     pub event_count: usize,
     #[serde(default)]
     pub stroke_count: usize,
+}
+
+/// Read-only comparison values for one script section in one rehearsal.
+/// `None` values are intentional: they distinguish an unmarked section from a zero-second one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionRunComparison {
+    pub rehearsal_id: String,
+    pub rehearsal_name: String,
+    pub total_duration: f64,
+    pub marked: bool,
+    pub start: Option<f64>,
+    pub duration: Option<f64>,
+    /// Reveal/Hide event times relative to this section's ScriptMark.
+    pub reveal_hide: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionComparison {
+    pub section_id: String,
+    pub section_text: String,
+    pub runs: Vec<SectionRunComparison>,
+}
+
+/// Align multiple rehearsal snapshots against the project's stable ScriptSection IDs.
+/// This function only borrows its inputs and never edits rehearsal data.
+pub fn compare_script_sections(
+    sections: &[super::script::ScriptSection],
+    rehearsals: &[Rehearsal],
+) -> Vec<SectionComparison> {
+    use crate::timeline::TimelineEvent;
+
+    sections
+        .iter()
+        .enumerate()
+        .map(|(section_index, section)| {
+            let mut runs = Vec::with_capacity(rehearsals.len());
+            for rehearsal in rehearsals {
+                let anchors = rehearsal.script_anchors();
+                let start = anchors
+                    .iter()
+                    .find_map(|(id, t)| (id == &section.id).then_some(*t));
+                let next_start = start.and_then(|start_t| {
+                    sections[section_index + 1..].iter().find_map(|next| {
+                        anchors.iter().find_map(|(id, t)| {
+                            (id == &next.id && *t >= start_t).then_some(*t)
+                        })
+                    })
+                });
+                let end = next_start.unwrap_or(rehearsal.duration);
+                let mut reveal_hide = Vec::new();
+                if let Some(start_t) = start {
+                    for event in &rehearsal.events {
+                        let (label, t) = match event {
+                            TimelineEvent::Reveal { element_id, t } => (format!("Reveal {element_id}"), *t),
+                            TimelineEvent::Hide { element_id, t } => (format!("Hide {element_id}"), *t),
+                            _ => continue,
+                        };
+                        if t >= start_t && t < end {
+                            reveal_hide.push((label, t - start_t));
+                        }
+                    }
+                }
+                runs.push(SectionRunComparison {
+                    rehearsal_id: rehearsal.id.clone(),
+                    rehearsal_name: rehearsal.name.clone(),
+                    total_duration: rehearsal.duration,
+                    marked: start.is_some(),
+                    start,
+                    duration: start.map(|t| (end - t).max(0.0)),
+                    reveal_hide,
+                });
+            }
+            SectionComparison {
+                section_id: section.id.clone(),
+                section_text: section.full.clone(),
+                runs,
+            }
+        })
+        .collect()
 }
 
 impl RehearsalMeta {
@@ -343,6 +476,26 @@ mod tests {
         // 越界安全
         assert!(r.remove_event(9).is_none());
         assert_eq!(r.events.len(), 2);
+    }
+
+    #[test]
+    fn shift_events_after_shifts_all_later_events() {
+        let mut r = editing_rehearsal();
+        // 把 @8.0 之后的所有事件平移 +3s（假设新录音比原段长 3s）
+        let n = r.shift_events_after(8.0, 3.0);
+        assert_eq!(n, 2); // b @8.0 不动，c @20.0 → 23.0
+        assert!(crate::timeline::is_sorted(&r.events));
+        let times: Vec<f64> = r.events.iter().map(|e| e.time()).collect();
+        assert_eq!(times, vec![2.0, 8.0, 23.0]);
+    }
+
+    #[test]
+    fn shift_events_after_handles_zero_delta() {
+        let mut r = editing_rehearsal();
+        let n = r.shift_events_after(5.0, 0.0);
+        assert_eq!(n, 0);
+        let times: Vec<f64> = r.events.iter().map(|e| e.time()).collect();
+        assert_eq!(times, vec![2.0, 8.0, 20.0]);
     }
 
     #[test]

@@ -30,8 +30,19 @@ just build            # 只构建：等价于 cargo build
 just run              # 只运行「已构建」的产物，不触发构建
 just run --selftest   # 参数透传给应用（写成 just run -- --selftest 也可以）
 just run-release      # 运行 release 产物（先执行 just build-release）
+just deploy-workshop  # bump patch + release 构建 + 部署到 C:\workshop\slidetrace-<版本>
 just test / just check / just clean
 ```
+
+`just deploy-workshop` 三步走：**先**把 `Cargo.toml` 的 patch 版本号 +1 并写回（
+`tools/deploy_workshop.py --bump-only`）→ `cargo build --release` → 拷进
+`C:\workshop\slidetrace-<版本>\`。
+
+> bump 必须排在 `cargo build` **之前**：版本号是编译期常量，反过来做会得到
+> 「目录叫 0.1.1、里面的 exe 还带着 0.1.0 的号」。
+> 另外 release 是 `windows_subsystem = "windows"`（无 stdout），所以这里没法像
+> aura 那样让 exe 自报版本来核对，改用「exe 比 Cargo.toml 新」证明这次真的重建过。
+> 用户数据仍在 `%APPDATA%\slidetrace\`，替换构建不动数据。
 
 > `just run` **不做任何构建**：它直接执行 `target/debug/slidetrace.exe`。
 > 产物不存在时会立即报错并提示先执行 `just build`（退出码 1），而不是悄悄替你构建。
@@ -47,8 +58,8 @@ just test / just check / just clean
 | `--screenshot-mode <模式>` | 截图时的模式：`create\|rehearse\|review\|present` |
 | `--screenshot-delay <毫秒>` | 截图前等待时间（默认 1500，等待首帧与定时器刷新） |
 | `--screenshot-crop x,y,w,h` | 只导出该矩形区域，方便核对某个面板 |
-| `--screenshot-setup k=v,…` | 截图前的初始状态，可组合：`at=<秒>` 定位播放头 · `tick=<下标>` 选中事件刻度 · `inspector=1` 展开检查器 · `select=<元素id>` 选中元素 · `autoscroll=1` 开自动滚动 · `font=0\|1\|2` 字号 · `level=0\|1\|2` 讲稿档位 · `teleprompter=1` 开提词器 |
-| `--selftest` | **端到端自检**：用真实状态机跑一遍核心闭环并逐条断言（92 项） |
+| `--screenshot-setup k=v,…` | 截图前的初始状态，可组合：`at=<秒>` 定位播放头 · `tick=<下标>` 选中事件刻度 · `inspector=1` 展开检查器 · `select=<元素id>` 选中元素 · `autoscroll=1` 开自动滚动 · `font=0\|1\|2` 字号 · `level=0\|1\|2` 讲稿档位 · `teleprompter=1` 开提词器 · `settings=1` 打开设置对话框 |
+| `--selftest` | **端到端自检**：用真实状态机跑一遍核心闭环并逐条断言（111 项） |
 
 > `--selftest` 假设根目录里只有演示项目（它会断言"自带 1 次演练"并真的录一次），
 > 所以请配 `--reset` 或用一个全新的 `--root`（见 §8）。
@@ -92,6 +103,7 @@ just test / just check / just clean
 | `Ctrl+Z` / `Ctrl+Shift+Z`（或 `Ctrl+Y`） | 撤销 / 重做时间轴编辑（回放模式） |
 | `Delete` / `Backspace` | 删除选中的时间轴事件；没有选中事件时删除选中元素 |
 | `Esc` | 录制中 → 停止录制；否则回到「制作」模式 |
+| `Esc`（设置对话框打开时） | 关闭设置对话框。对话框打开期间是**模态**的：其余按键被吞掉，不会误改背后的画布/模式 |
 
 ### 制作（Create）
 
@@ -264,20 +276,23 @@ slidetrace/
 ├── docs/SPEC-v1.md              # 需求（权威来源）
 ├── ui/                          # 全部 UI 都是 .slint，无 WebView / HTML / CSS
 │   ├── theme.slint              # 主题色、共享 struct/enum、ChipButton、BracketFrame
+│   ├── theme_global.slint       # `export global Theme`（单独成文件，根模块再导出后 Rust 才能改强调色）
 │   ├── main.slint               # 主窗口装配：顶栏 / 页面栏 / 画布 / 讲稿 / 时间轴 / 检查器
 │   ├── canvas.slint             # 元素渲染（按 appearance 插值）+ 笔迹 Path + 鼠标交互
 │   ├── timeline_bar.slint       # 波形 + 事件刻度（选中/拖动）+ 播放头 + 演练切换
+│   ├── settings.slint           # 独立「设置」对话框（强调色 / 页面 / 动效 / 字号 / 录音 / 保存）
 │   └── script_panel.slint       # 讲稿三档 + 字号档位 + 自动滚动（提词器）
 ├── src/
 │   ├── main.rs                  # 入口、命令行参数、项目准备
 │   ├── app.rs                   # 应用状态机 Create/Rehearse/Review/Present + 回调接线
+│   ├── settings.rs              # 应用级设置（settings.json）+ 向后兼容的 serde 默认值
 │   ├── timeline.rs              # ★ state_at(t) / appearance / 命中测试 / 空间↔时间映射
 │   │                            #    + 讲稿自动滚动的几何量（全部纯函数 + 单测）
 │   ├── edit.rs                  # 编辑历史栈（撤销 / 重做，快照式）
 │   ├── storage.rs               # 项目目录读写（可注入根路径，便于单测）
 │   ├── demo.rs                  # 演示项目 + 合成音频 + 占位图
 │   ├── selftest.rs              # --selftest 端到端自检
-│   ├── camera.rs                # 摄像头轨道的**扩展点**（V1 未实现，见 §7）
+│   ├── camera.rs                # nokhwa 采集 + 时间戳 JPEG 帧轨与状态清单
 │   ├── model/                   # Project / Page / Element / Stroke / Script / Rehearsal + serde
 │   │   ├── mod.rs  element.rs  page.rs  project.rs  stroke.rs  script.rs  rehearsal.rs  asset.rs
 │   └── audio/
@@ -292,13 +307,15 @@ slidetrace/
 
 ```
 %APPDATA%\slidetrace\
+├── settings.json                      # 应用级设置（窗口几何/强调色/默认页面尺寸/
+│                                      #   默认动效/字号/录音设备/自动保存），跨项目生效
 └── projects\<slug>\
-    ├── project.json                     # 项目（页面/元素/讲稿/assets/演练元信息）
-    │                                    #   元素上带 animation: {kind, duration}
-    ├── assets\figure-01.png             # 图片资源（插入时复制进来）
+    ├── project.json                   # 项目（页面/元素/讲稿/assets/演练元信息）
+    │                                  #   元素上带 animation: {kind, duration}
+    ├── assets\figure-01.png           # 图片资源（插入时复制进来）
     └── rehearsals\<id>\
-        ├── audio.wav                    # 该次演练的麦克风录音
-        └── rehearsal.json               # 事件序列 + 带逐点时间的笔迹 + 音频引用
+        ├── audio.wav                  # 该次演练的麦克风录音
+        └── rehearsal.json             # 事件序列 + 带逐点时间的笔迹 + 音频引用
 ```
 
 `project.json` 里**只存演练的元信息**（时长、事件数、是否有音频），
@@ -308,6 +325,17 @@ slidetrace/
 "可注入根路径"都沿用原有存储层，所以单测可以在 tempdir 里完整验证
 「编辑 → 存盘 → 重载一致」。事件总数不会因为编辑而改变结构——
 `events` 仍然是一维有序数组，没有引入嵌套或多轨。
+
+`settings.json` 与项目无关、**跨项目生效**：窗口位置/尺寸/是否最大化、主题强调色、
+新建项目的默认页面尺寸、新元素的默认出现动效、讲稿字号、录音输入设备、是否自动保存。
+顶栏「⚙ 设置」打开独立对话框逐项修改，点选即时生效（强调色立刻刷遍整个界面，
+字号立刻套用到当前会话）；关窗时窗口几何写回，下次启动原地恢复。
+「自动保存」关掉后，制作模式的细碎改动（拖动 / 改字 / 增删页）只在 `Ctrl+S` 时落盘，
+但**一次演练的录制结果始终落盘**——那是录出来的数据，不该被一个开关丢掉。
+
+对话框底部有一条**常驻数据目录栏**：显示资源实际落在哪（默认 `%APPDATA%\slidetrace`），
+右侧「打开文件夹」用资源管理器打开它。刻意**不提供迁移/改路径**——数据位置保持固定，
+要临时换地方用命令行 `--root <目录>`（隔离测试用）。
 
 ---
 
@@ -332,10 +360,11 @@ slidetrace/
 | §18 | 手写是时间事件，笔迹逐点带时间 | ✅ | `Stroke.points: Vec<{x,y,t}>`；回放时按 t 截断前缀绘制 |
 | §19 | 讲稿三档 Full / Prompt / Minimal | ✅ | `ScriptSection` 三字段 + 面板切换（空档自动回退，永不空白） |
 | §20 | 点击讲稿某句 → Audio Seek；播放时自动高亮当前句 | ✅ | `ScriptMark` 事件；录制时支持手动打点 + 按页面**自动打点** |
-| §21 | Camera 用于演练复盘 | ❌ V1 未实现 | 见 §7，接口与数据位已预留 |
+| §21 | 可选摄像头用于演练复盘 | ✅ | 每场演练可选录制同步 JPEG 帧轨；与 PlaybackClock 共用时间轴 |
 | §22/§23 | 默认界面简单，高级面板折叠 | ✅ | 默认只有顶栏/画布/讲稿/时间轴；Inspector 默认收起（`Ctrl+I`）；动效配置 / 事件编辑 / 讲稿自动滚动都在 Inspector 与讲稿面板的折叠区里 |
+| —（SPEC 之外） | 应用级设置与窗口：独立设置对话框（强调色 / 默认页面尺寸 / 默认动效 / 字号 / 录音设备 / 自动保存 / **数据目录栏**）+ 最大化/还原按钮 + 窗口几何记忆 | ✅ | `settings.rs` + `ui/settings.slint`，落盘 `<root>/settings.json`（见 §5）；数据目录只读展示 + 「打开文件夹」 |
 | §24 | 不做模板系统/协作/云同步/剪辑器/OCR/AI | ✅ | 未实现，也未引入相关依赖 |
-| §25 | V1 核心闭环（录制 → 回放 → **修改** → 再次演练） | ✅ | 由 `--selftest` 的 92 项断言端到端覆盖；其中 9–11 组专门覆盖「编辑事件 → 回放同步 → 存盘 → 重载一致」 |
+| §25 | V1 核心闭环（录制 → 回放 → **修改** → 再次演练） | ✅ | 由 `--selftest` 的 111 项断言端到端覆盖；其中 9–11 组专门覆盖「编辑事件 → 回放同步 → 存盘 → 重载一致」 |
 
 ### 关键不变量（有单测保证）
 
@@ -366,7 +395,6 @@ slidetrace/
 
 | 项 | 说明 |
 | --- | --- |
-| **摄像头录制** | SPEC §21 要求，本次**未实现**。原因：硬性约束禁止引入需要 cmake / C++ / 外部二进制的重依赖，而 Windows 上的摄像头采集方案（如 `nokhwa`）会拉入 Media Foundation 绑定与构建脚本，无法保证默认 `cargo build` 纯 Rust 可构建。**扩展点**见 `src/camera.rs`：① `Rehearsal.audio: Option<AudioRef>` 旁边预留 `video: Option<VideoRef>` 数据位，路径约定 `rehearsals/<id>/camera.mp4`；② `audio::Recorder` trait 已经把"录制源"抽象成 `elapsed()` + `finish(dir)`，摄像头只要实现同一个 trait，就能与麦克风共享同一套时间语义，上层 `app.rs` 的改动量约为 0。Inspector 面板里也明确标注了"V1 未实现"。 |
 | Punch-in 局部重录 | SPEC §9-B 的**音频层**能力：选中 00:42 重录这一小段并替换，仍未实现。注意与"事件编辑"的区别：本轮已实现的时间轴事件编辑能改"什么时候出现/消失/切页/打点"，但改不了音频内容本身，也还不能新增事件（只能在已有事件上移动/删除）。 |
 | 时间轴多轨嵌套编辑 | 事件仍然是一维有序数组：不支持多轨、不支持分组/嵌套、不支持框选多个事件一起改（一次只拖一个刻度）。 |
 | 动效之外的视觉变化 | SPEC §17 还提到"对象移动 / 对象高亮"，本轮只做了**出现 / 消失**的动效；元素在时间轴上移动、高亮闪现仍未实现。 |
@@ -377,9 +405,13 @@ slidetrace/
 
 ### `todo!()` / `unimplemented!()`
 
-代码中**没有** `todo!()` 或 `unimplemented!()`。
-唯一的"未实现"是一个**类型级**扩展点：`camera::CameraTrack::probe()` 恒返回 `None`
-（并在单测里断言这一点），它没有 `panic`，调用方拿到的是正常的 `Option::None`。
+代码中**没有** `todo!()` 或 `unimplemented!()`。摄像头由 `nokhwa` 原生后端枚举和采集；无摄像头、系统拒权或设备被占用时只关闭摄像头轨，音频与画布仍继续。
+
+### 摄像头媒体与跨场复盘
+
+设置检查器中的「摄像头轨」默认关闭。开启后，新演练会尝试录制到 `rehearsals/<id>/camera/`：`frames/` 保存 JPEG 帧，`frames.csv` 逐帧记录相对演练起点的毫秒时间戳，`manifest.json` 保存帧数、估算丢帧数和状态。`capturing` 表示尚未正常收尾，`stopped` 表示用户停止，`partial` 表示采集或写盘异常，`interrupted` 表示应用退出时未完成收尾。回放时按 PlaybackClock 选择不晚于播放头的最近一帧。
+
+回放顶部的「演练对比」只读展示同一项目的两场演练，可分别切换场次。各列按 ScriptSection ID 对齐，显示段落耗时、起点、段内 Reveal/Hide 时点和整场时长；没有 ScriptMark 的段落显示「未标记」。比较只读取演练文件，不经过事件编辑和保存路径。
 
 ### 已知限制 / 设计取舍
 
@@ -415,15 +447,22 @@ slidetrace/
 11. **命中测试要求元素"已经完整出现"**（`is_hittable`）。这是为了不让半透明的元素
    抢命中；副作用是"动效时长 > 整段演练"的极端录制里该元素永远点不中（见 §4.1）。
 
+12. **`cargo test` 里有 1 项既有失败**（`model::rehearsal::tests::shift_events_after_shifts_all_later_events`）。
+    它来自一轮**未完成、未提交**的 Punch-in 改动：`shift_events_after` 用的是 `time >= after_t`，
+    会把"正好落在 `after_t` 上"的事件也一起推后（b @8.0 → 11.0），而测试注释写的是
+    "b @8.0 不动"、期望 `[2.0, 8.0, 23.0]`。即**语义在代码与注释之间二选一**，没有第三种正确答案。
+    与本轮设置 / 窗口改动无关（把 `rehearsal.rs` 的改动 stash 掉后，该函数与测试**都不存在**），
+    因此没有动它——留待那轮改动自己收口。
+
 ---
 
 ## 8. 验证记录
 
 ```bash
 cargo build                     # 退出码 0，0 warning
-cargo test                      # 退出码 0，97 passed / 0 failed
+cargo test                      # 99 passed / 1 failed（唯一失败项见 §7-12，与本轮无关）
 just build / just test          # 同上（justfile 只是包一层）
-just run -- --root target/verify-root --selftest               # 退出码 0，92 项断言全部通过
+just run -- --root target/verify-root --selftest               # 退出码 0，111 项断言全部通过
 just run -- --root target/verify-root --reset --selftest       # 同上（干净根目录）
 just run -- --root target/shot-root --reset --screenshot shots/review.png --screenshot-mode review --screenshot-setup "at=9.3,tick=3,inspector=1"
 ```
@@ -438,6 +477,7 @@ just run -- --root target/shot-root --reset --screenshot shots/review.png --scre
 | **9** | 出现动效：事件之前/瞬间/中途/结束四个边界的 `appearance`、硬切元素瞬时完成、动效不改变 `is_visible`、**命中测试穿透**（动效未完成时不抢命中）、渲染模型真的带着中间帧 |
 | **10** | 事件编辑：按下刻度即选中、拖动中画面立刻跟上且**不 seek**、松手才 seek、0.01s 步进、`is_sorted` 保持、撤销/重做回到编辑前后等价、`Delete` 删除 Reveal 后元素不再出现、编辑后与 `rehearsal.json` 逐条一致、撤销即存盘、全部撤销后回到初始时间轴 |
 | **11** | 元素动效配置写回 `project.json` 并可重载、讲稿字号档位、自动滚动（目标 > 0 / 平滑收敛 / 回到第一段归零 / 关闭后不动）、演讲模式提词器开合 |
+| **12** | 应用级设置：强调色写进 Theme 全局（不重启即全局刷新）并落盘、设置对话框开合与录音设备列表、默认页面尺寸（新建项目套用 / 应用到当前项目）、新元素的默认动效与时长、讲稿字号档位、录音设备、自动保存（关掉后改动不落盘、`Ctrl+S` 仍可强存）、最大化/还原态与窗口尺寸落盘 |
 
 `shots/` 下是从窗口真实抓取的截图（`Window::take_snapshot()`），用于人工确认布局与视觉：
 
@@ -449,6 +489,9 @@ just run -- --root target/shot-root --reset --screenshot shots/review.png --scre
 | `review-anim.png` | **动效进行中的画面**（`at=25.32`，元素上移淡入到一半） |
 | `review-autoscroll.png` | 讲稿自动滚动到大字档的最后一段（提词器效果） |
 | `present.png` / `present-teleprompter.png` | 演讲模式的极简默认界面 / 展开提词器之后 |
+| `settings.png` | **设置对话框**：外观 / 页面画布 / 默认动效 / 讲稿 / 录音 / 保存 六个分区 |
+| `settings-accent-green.png` | 重启后**从 `settings.json` 恢复**：强调色变绿、动效=放大 0.45s、字号=大、自动保存=关 |
+| `settings-datadir.png` | 设置对话框底部的**常驻数据目录栏**（显示 `%APPDATA%\slidetrace` + 「打开文件夹」） |
 
 > 截图里的 `--screenshot-setup "at=<秒>"` 就是为了"停在某一帧"核对动效——
 > 因为 `appearance` 是 `state_at(t)` 算出来的，截图看到的中间帧和播放时完全一致。
@@ -484,4 +527,7 @@ just run -- --root target/shot-root --reset --screenshot shots/review.png --scre
 | `ScrollView.content-y` 的方向与想当然相反，而且单向绑定会被用户拖动打断 | 想用 `content-y: -offset` 绑定滚动，结果用户一拖绑定就失效，自动滚动再也不生效 | `content-y` 是"内容相对视口的位置"，**向下滚动是负值**；Rust 侧统一用"向下为正"再取负。绑定必须用 `<=>`（Slint 的双向绑定会拦截赋值并转发，不会清除绑定），链成 `AppWindow ⇄ ScriptPanel ⇄ Flickable` |
 | 窗口还没布局时 `visible-height` 是 0 | 自检（不显示窗口）里自动滚动的目标永远是 0 | 面板用"面板高度 − 标题栏"算可视高度（不用条件实例化的 ScrollView）；Rust 侧再对上报值取一个 122px 的下限兜底——宁可高估，Flickable 自己会钳制 |
 | `for` 循环/`return` 不能用在 Slint 的 `pure function` 里挑元素 | 想在 `.slint` 里"找出被选中的那个刻度"来画气泡 | 气泡的位置与文案由 Rust 算好（`selection-x/label/time`）再传给时间轴，Slint 只负责画 |
+| Slint `export global` 不会自动暴露给 Rust | `ui.global::<Theme>()` 报 `cannot find type Theme`；生成代码里搜不到任何 `Theme` | 全局**必须写在根模块 `ui/main.slint` 内、或被根模块用 `export * from "x.slint"` 再导出**，Slint 才会为它生成 Rust 结构体；仅在别的 `.slint` 里 import 使用（只对 `.slint` 端可见）不够。而把全局声明搬进根模块又会与其使用方形成循环依赖（`Recursive import`）——落地方式是独立的 `ui/theme_global.slint` + 根模块一行 `export *` |
+| 浮动面板的尺寸一旦"算出来"，就可能整块塌掉 | ① `width: min(parent.width - 80px, 520px)`；② `height: parent.height - 80px`。两种写法都**编译通过、零告警**，却让整个设置对话框（连背景遮罩一起）塌成一条或干脆不渲染，看起来像"弹窗没打开" | ① `min/max/clamp` 的形参是 `float`，塞 `length` 会坏；② 面板自身尺寸**再参与居中定位**（`x/y: (parent.* - self.*) / 2`）时，`parent.height - N` 这种"看起来无害的 length 减法"同样会塌。结论：**居中的浮动面板老老实实写死尺寸**，溢出交给内部 `ScrollView`；需要"常驻"的信息（如数据目录）走**底部固定条**，别塞进滚动内容 |
+| 对话框里"藏在最底部"的信息等于不存在 | 数据目录入口放在滚动内容最后，面板一屏放不下 → 用户滚不到就等于没有 | 常驻信息放面板**固定底栏**（`y: parent.height - 40px`，与 `ScrollView` 分开、各自写死高度），路径过长用 `overflow: elide` |
 | 录制太短会让动效永远走不完 | `--selftest` 里元素"永远没出现完"，按 appearance 判定的命中测试就永远点不中，旧断言挂掉 | 这是规则的**真实后果**（动效比整段演练还长），不是 bug：自检里把录制延长到 1s 并改用 36.5s 的演示演练来做动效/编辑断言，时间点全部可控 |

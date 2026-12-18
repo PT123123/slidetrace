@@ -9,6 +9,7 @@
 #   just run
 #   just run --selftest
 #   just run -- --root target/verify-root --selftest
+#   just deploy-workshop   # bump patch + release 构建 + 部署到 C:\workshop\slidetrace-<ver>
 #
 # 目标平台：Windows / x86_64-pc-windows-msvc
 
@@ -33,6 +34,17 @@ build-release:
 # 运行已构建的 debug 产物。不会构建；产物不存在时直接报错。
 run *args:
     $bin = '{{debug_bin}}'; if (-not (Test-Path $bin)) { Write-Host "[just run] 未找到 $bin —— 请先执行: just build" -ForegroundColor Red; exit 1 }; $rest = @(); $raw = '{{args}}'.Trim(); if ($raw.Length -gt 0) { $rest = $raw -split '\s+'; if ($rest[0] -eq '--') { $rest = @($rest | Select-Object -Skip 1) } }; & $bin @rest; exit $LASTEXITCODE
+
+# 推进 Cargo.toml 的 patch 版本号（deploy-workshop 会在构建前调用）
+bump-version:
+    python tools/deploy_workshop.py --bump-only
+
+# 构建 release 并部署到 C:\workshop\slidetrace-<版本>（每次 PATCH +1）
+deploy-workshop: bump-version
+    # bump 必须在 cargo build 之前：否则目录名是 0.1.1、里面的 exe 还带着 0.1.0 的号
+    # （版本号是编译期常量）。详见 tools/deploy_workshop.py 顶部。
+    cargo build --release
+    python tools/deploy_workshop.py --no-bump
 
 # 运行已构建的 release 产物。不会构建；产物不存在时直接报错。
 run-release *args:

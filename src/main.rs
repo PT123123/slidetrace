@@ -12,6 +12,7 @@ mod demo;
 mod edit;
 mod model;
 mod selftest;
+mod settings;
 mod storage;
 mod timeline;
 
@@ -40,6 +41,7 @@ slidetrace —— 以讲话时间为主轴的演讲创作与演练工作台
                             inspector=1 展开检查器 · select=<元素id> 选中元素
                             autoscroll=1 开讲稿自动滚动 · font=0|1|2 字号
                             level=0|1|2 讲稿档位 · teleprompter=1 开提词器
+                            settings=1 打开设置对话框
   --selftest                开发用：用真实状态机跑一遍核心闭环并逐条断言
   -h, --help                显示本帮助
 
@@ -113,6 +115,7 @@ fn parse_shot_setup(spec: &str) -> Result<ShotSetup, String> {
             "inspector" => s.inspector = truthy(value),
             "autoscroll" => s.autoscroll = truthy(value),
             "teleprompter" => s.teleprompter = truthy(value),
+            "settings" => s.settings = truthy(value),
             "select" => s.select = Some(value.to_string()),
             "font" => s.font = Some(value.parse().map_err(|_| format!("font 需要 0/1/2：{value}"))?),
             "level" => {

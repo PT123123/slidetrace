@@ -38,15 +38,32 @@ pub struct MicRecorder {
 }
 
 impl MicRecorder {
-    /// 打开默认输入设备并开始采集。
+    /// 打开输入设备并开始采集。
     ///
+    /// `device` 为 `Some("设备名")` 时优先选用该设备，`None` 或空串则使用系统默认设备。
     /// 失败时返回可读的中文原因（没有麦克风、设备被占用、格式不支持等），
     /// 由上层决定是否降级成"无声演练"。
-    pub fn start() -> Result<Self, String> {
+    pub fn start(device: Option<&str>) -> Result<Self, String> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| "找不到可用的麦克风输入设备".to_string())?;
+        let device = if let Some(name) = device {
+            if !name.is_empty() {
+                host.input_devices()
+                    .ok()
+                    .and_then(|mut ds| {
+                        ds.find(|d| {
+                            d.description()
+                                .map(|desc| desc.name() == name)
+                                .unwrap_or(false)
+                        })
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| "找不到可用的麦克风输入设备".to_string())?;
         let device_name = device
             .description()
             .map(|d| d.name().to_string())
@@ -209,6 +226,26 @@ pub fn input_device_available() -> Option<String> {
     let host = cpal::default_host();
     host.default_input_device()
         .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+}
+
+/// 列出所有可用的输入设备名称（供设置面板选择录音设备）。
+///
+/// 名称来自 cpal 的 `DeviceDescription::name()`；重复项会被去重。
+/// 调用方通常在列表最前面补一个空串表示"默认设备"。
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for d in devices {
+            if let Ok(desc) = d.description() {
+                let n = desc.name().to_string();
+                if !n.is_empty() && !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    names
 }
 
 #[cfg(test)]

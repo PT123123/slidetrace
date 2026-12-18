@@ -5,7 +5,8 @@
 // 鼠标事件也在这里反变换回页面坐标后再交给 Rust，
 // 保证"元素位置 / 笔迹坐标 / 鼠标坐标"三者永远在同一坐标系里。
 
-import { Theme, ElementVisual, StrokeVisual, BracketFrame } from "theme.slint";
+import { ElementVisual, StrokeVisual, BracketFrame } from "theme.slint";
+import { Theme } from "theme_global.slint";
 import { LineEdit } from "std-widgets.slint";
 
 export component Canvas inherits Rectangle {

@@ -24,7 +24,10 @@ pub use asset::AssetRef;
 pub use element::{Element, ElementId, ElementKind, TextAlign};
 pub use page::{Page, PageId, Size};
 pub use project::Project;
-pub use rehearsal::{AudioRef, Rehearsal, RehearsalMeta};
+pub use rehearsal::{
+    compare_script_sections, AudioRef, CameraFileStatus, Rehearsal, RehearsalMeta,
+    VideoRef,
+};
 pub use script::{ScriptDoc, ScriptSection, SectionId};
 pub use stroke::Stroke;
 
